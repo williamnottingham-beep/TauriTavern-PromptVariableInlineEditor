@@ -110,12 +110,98 @@ function isElementRendered(el) {
     return rect.width >= 150 && rect.height >= 60;
 }
 
+const BLOCK_EDITOR_TAGS = new Set([
+    'DIV', 'P', 'LI', 'BLOCKQUOTE', 'PRE',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'TR',
+]);
+
+function isBlockEditorNode(node) {
+    return node instanceof Element && BLOCK_EDITOR_TAGS.has(node.tagName);
+}
+
+function isTrailingPlaceholderBr(parent, brIndex) {
+    if (!isBlockEditorNode(parent)) return false;
+    const children = parent.childNodes;
+    for (let i = brIndex + 1; i < children.length; i++) {
+        const sib = children[i];
+        if (sib.nodeType === Node.COMMENT_NODE) continue;
+        if (sib.nodeType === Node.TEXT_NODE && (sib.nodeValue || '') === '') continue;
+        return false;
+    }
+    return true;
+}
+
+function extractContentEditableText(root) {
+    function walk(node, isRoot) {
+        const children = node.childNodes;
+        const parts = [];
+        let pendingBlockBreak = false;
+        let hasInlineContent = false;
+
+        for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (child.nodeType === Node.TEXT_NODE) {
+                const val = child.nodeValue || '';
+                if (!val) continue;
+                if (pendingBlockBreak) {
+                    parts.push('\n');
+                    pendingBlockBreak = false;
+                }
+                parts.push(val);
+                hasInlineContent = !val.endsWith('\n');
+            } else if (child instanceof HTMLBRElement) {
+                if (!isRoot && isTrailingPlaceholderBr(node, i)) {
+                    continue;
+                }
+                if (pendingBlockBreak) {
+                    parts.push('\n');
+                    pendingBlockBreak = false;
+                }
+                parts.push('\n');
+                hasInlineContent = false;
+            } else if (isBlockEditorNode(child)) {
+                if (pendingBlockBreak || hasInlineContent) {
+                    parts.push('\n');
+                }
+                parts.push(walk(child, false));
+                pendingBlockBreak = true;
+                hasInlineContent = false;
+            } else if (child instanceof Element) {
+                if (pendingBlockBreak) {
+                    parts.push('\n');
+                    pendingBlockBreak = false;
+                }
+                const txt = walk(child, false);
+                parts.push(txt);
+                if (txt) {
+                    hasInlineContent = !txt.endsWith('\n');
+                }
+            }
+        }
+
+        return parts.join('');
+    }
+
+    return walk(root, true);
+}
+
 function getEditorValue(el) {
     if (!el) return '';
     if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
         return el.value || '';
     }
-    return el.innerText || el.textContent || '';
+    if (el.classList?.contains('cm-content')) {
+        const cmDoc = el.cmView?.view?.state?.doc || el.closest?.('.cm-editor')?.cmView?.view?.state?.doc;
+        if (typeof cmDoc?.toString === 'function') {
+            return cmDoc.toString();
+        }
+        const cmLines = el.querySelectorAll('.cm-line');
+        if (cmLines.length > 0) {
+            return Array.from(cmLines, line => line.textContent ?? '').join('\n');
+        }
+    }
+    return extractContentEditableText(el);
 }
 
 function setNativeTextareaValue(textarea, value) {
