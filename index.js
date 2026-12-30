@@ -1,8 +1,14 @@
+
+
+
+
 'use strict';
 
 const EXTENSION_KEY = 'promptVarEditor';
 const UI_IDS = {
+    bar: 'st_pve_floating_bar',
     toggleBtn: 'st_pve_toggle_btn',
+    previewBtn: 'st_pve_preview_toggle_btn',
     panel: 'st_pve_panel',
     body: 'st_pve_body',
     applyBtn: 'st_pve_apply_btn',
@@ -10,6 +16,10 @@ const UI_IDS = {
     status: 'st_pve_status',
     tabVars: 'st_pve_tab_vars',
     tabPreview: 'st_pve_tab_preview',
+    previewOverlay: 'st_pve_preview_overlay',
+    previewContent: 'st_pve_preview_content',
+    previewCopyBtn: 'st_pve_preview_copy_btn',
+    previewCloseBtn: 'st_pve_preview_close_btn',
     settingsBlock: 'st_pve_ext_settings',
     forceToggle: 'st_pve_force_show',
 };
@@ -34,8 +44,10 @@ let currentBindings = [];
 let currentGroups = [];
 let currentVarNames = [];
 let activeTab = 'vars'; // 'vars' | 'preview'
+let isPreviewOpen = false;
 let scanTimer = null;
 let lastRenderSignature = '';
+let lastPreviewSignature = '';
 let lastCheckedEditor = null;
 let lastCheckedText = '';
 
@@ -487,10 +499,8 @@ async function resolveBindings(promptId, currentText) {
     };
 }
 
-function buildResolvedPreviewText(rawText, groups) {
-    if (!rawText) return '';
+function buildResolvedMap(groups) {
     const resolvedMap = new Map();
-
     for (const group of groups) {
         let acc = undefined;
         for (const def of group.definitions) {
@@ -512,40 +522,110 @@ function buildResolvedPreviewText(rawText, groups) {
             resolvedMap.set(group.varName, acc);
         }
     }
+    return resolvedMap;
+}
 
-    function substitute(text) {
-        const macros = findBalancedMacros(text, 0, text.length);
-        if (macros.length === 0) return text;
-        let out = '';
-        let cursor = 0;
+function resolveTextString(text, resolvedMap, depth = 0) {
+    if (!text || depth > 8) return text;
+    const macros = findBalancedMacros(text, 0, text.length);
+    if (macros.length === 0) return text;
 
-        for (const m of macros) {
-            out += text.slice(cursor, m.start);
-            const seps = getTopLevelColonSeparators(text, m.innerStart, m.innerEnd, 1);
-            let varName = null;
-            if (seps.length >= 1) {
-                const name = text.slice(m.innerStart, seps[0]).trim().toLowerCase();
-                if (name === 'getvar') {
-                    varName = text.slice(seps[0] + 2, m.innerEnd).trim();
-                }
-            } else {
-                const inner = text.slice(m.innerStart, m.innerEnd);
-                const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
-                if (legacy) varName = legacy[1].trim();
-            }
+    let out = '';
+    let cursor = 0;
 
-            if (varName !== null && resolvedMap.has(varName)) {
-                out += resolvedMap.get(varName);
-            } else {
-                out += text.slice(m.start, m.end);
-            }
+    for (const m of macros) {
+        out += text.slice(cursor, m.start);
+        const seps = getTopLevelColonSeparators(text, m.innerStart, m.innerEnd, 2);
+        const macroName = seps.length >= 1 ? text.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
+
+        if (macroName === 'setvar' || macroName === 'addvar') {
             cursor = m.end;
+            continue;
         }
-        out += text.slice(cursor);
-        return out;
+
+        let varName = null;
+        if (macroName === 'getvar' && seps.length >= 1) {
+            varName = text.slice(seps[0] + 2, m.innerEnd).trim();
+        } else {
+            const inner = text.slice(m.innerStart, m.innerEnd);
+            const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
+            if (legacy) varName = legacy[1].trim();
+        }
+
+        if (varName !== null && resolvedMap.has(varName)) {
+            out += resolveTextString(resolvedMap.get(varName), resolvedMap, depth + 1);
+        } else {
+            out += text.slice(m.start, m.end);
+        }
+        cursor = m.end;
     }
 
-    return substitute(rawText);
+    out += text.slice(cursor);
+    return out;
+}
+
+function buildResolvedPreviewParts(rawText, groups) {
+    if (!rawText) return { text: '', parts: [] };
+    const resolvedMap = buildResolvedMap(groups);
+    const macros = findBalancedMacros(rawText, 0, rawText.length);
+    const parts = [];
+    let plainText = '';
+    let cursor = 0;
+
+    for (const m of macros) {
+        if (m.start > cursor) {
+            const chunk = rawText.slice(cursor, m.start);
+            parts.push({ type: 'text', value: chunk });
+            plainText += chunk;
+        }
+
+        const seps = getTopLevelColonSeparators(rawText, m.innerStart, m.innerEnd, 2);
+        const macroName = seps.length >= 1 ? rawText.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
+
+        if (macroName === 'setvar' || macroName === 'addvar') {
+            cursor = m.end;
+            continue;
+        }
+
+        let varName = null;
+        if (macroName === 'getvar' && seps.length >= 1) {
+            varName = rawText.slice(seps[0] + 2, m.innerEnd).trim();
+        } else {
+            const inner = rawText.slice(m.innerStart, m.innerEnd);
+            const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
+            if (legacy) varName = legacy[1].trim();
+        }
+
+        if (varName !== null) {
+            if (resolvedMap.has(varName)) {
+                const resolvedVal = resolveTextString(resolvedMap.get(varName), resolvedMap, 1);
+                parts.push({ type: 'resolved', varName, value: resolvedVal });
+                plainText += resolvedVal;
+            } else {
+                const rawTag = rawText.slice(m.start, m.end);
+                parts.push({ type: 'unresolved', varName, value: rawTag });
+                plainText += rawTag;
+            }
+        } else {
+            const rawTag = rawText.slice(m.start, m.end);
+            parts.push({ type: 'text', value: rawTag });
+            plainText += rawTag;
+        }
+
+        cursor = m.end;
+    }
+
+    if (cursor < rawText.length) {
+        const tail = rawText.slice(cursor);
+        parts.push({ type: 'text', value: tail });
+        plainText += tail;
+    }
+
+    return { text: plainText, parts };
+}
+
+function buildResolvedPreviewText(rawText, groups) {
+    return buildResolvedPreviewParts(rawText, groups).text;
 }
 
 /* ---------------- Persistence ---------------- */
@@ -679,9 +759,45 @@ function ensureFloatingUi() {
     toggleBtn.addEventListener('click', () => {
         const settings = getSettings();
         settings.expanded = !settings.expanded;
+        if (settings.expanded) {
+            isPreviewOpen = false;
+        }
         saveExtensionSettings();
         refreshPanel({ preserveUnsaved: true, forceRebuild: true });
     });
+
+    const previewBtn = document.createElement('button');
+    previewBtn.type = 'button';
+    previewBtn.id = UI_IDS.previewBtn;
+    previewBtn.className = 'st-pve-floating-toggle';
+    previewBtn.title = 'Toggle read-only preview of this prompt with variables rendered';
+    previewBtn.innerHTML = '<i class="fa-solid fa-eye"></i> <span class="st-pve-preview-label">Preview</span>';
+
+    previewBtn.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+    });
+    isolateFromOutsideClose(previewBtn);
+
+    previewBtn.addEventListener('click', () => {
+        isPreviewOpen = !isPreviewOpen;
+        if (isPreviewOpen) {
+            const settings = getSettings();
+            if (settings.expanded) {
+                settings.expanded = false;
+                saveExtensionSettings();
+            }
+        }
+        refreshPanel({ preserveUnsaved: true, forceRebuild: true });
+    });
+
+    const bar = document.createElement('div');
+    bar.id = UI_IDS.bar;
+    bar.className = 'st-pve-floating-bar';
+    bar.style.display = 'none';
+    isolateFromOutsideClose(bar);
+    bar.appendChild(toggleBtn);
+    bar.appendChild(previewBtn);
 
     const panel = document.createElement('div');
     panel.id = UI_IDS.panel;
@@ -766,8 +882,72 @@ function ensureFloatingUi() {
     body.className = 'st-pve-body';
     panel.appendChild(body);
 
+    const previewOverlay = document.createElement('div');
+    previewOverlay.id = UI_IDS.previewOverlay;
+    previewOverlay.className = 'st-pve-preview-overlay';
+    previewOverlay.style.display = 'none';
+    isolateFromOutsideClose(previewOverlay);
+
+    const previewToolbar = document.createElement('div');
+    previewToolbar.className = 'st-pve-toolbar';
+
+    const previewTitleWrap = document.createElement('div');
+    previewTitleWrap.className = 'st-pve-preview-title-wrap';
+
+    const previewTitle = document.createElement('span');
+    previewTitle.className = 'st-pve-toolbar-title';
+    previewTitle.textContent = 'Rendered Prompt Preview';
+    previewTitleWrap.appendChild(previewTitle);
+
+    const readonlyBadge = document.createElement('span');
+    readonlyBadge.className = 'st-pve-readonly-pill';
+    readonlyBadge.textContent = 'Read-only';
+    previewTitleWrap.appendChild(readonlyBadge);
+
+    previewToolbar.appendChild(previewTitleWrap);
+
+    const previewActions = document.createElement('div');
+    previewActions.className = 'st-pve-toolbar-actions';
+
+    const previewCopyBtn = document.createElement('button');
+    previewCopyBtn.type = 'button';
+    previewCopyBtn.id = UI_IDS.previewCopyBtn;
+    previewCopyBtn.className = 'menu_button st-pve-copy-btn';
+    previewCopyBtn.innerHTML = '<i class="fa-solid fa-copy"></i> Copy';
+    previewCopyBtn.addEventListener('click', async () => {
+        const text = buildResolvedPreviewText(getEditorValue(activeEditorEl), currentGroups);
+        try {
+            await navigator.clipboard.writeText(text);
+            if (typeof toastr !== 'undefined') toastr.success('Copied rendered prompt preview.');
+        } catch {
+            // Ignore clipboard denial
+        }
+    });
+    previewActions.appendChild(previewCopyBtn);
+
+    const previewCloseBtn = document.createElement('button');
+    previewCloseBtn.type = 'button';
+    previewCloseBtn.id = UI_IDS.previewCloseBtn;
+    previewCloseBtn.className = 'menu_button st-pve-close-btn';
+    previewCloseBtn.title = 'Close preview';
+    previewCloseBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+    previewCloseBtn.addEventListener('click', () => {
+        isPreviewOpen = false;
+        refreshPanel({ preserveUnsaved: true });
+    });
+    previewActions.appendChild(previewCloseBtn);
+
+    previewToolbar.appendChild(previewActions);
+    previewOverlay.appendChild(previewToolbar);
+
+    const previewContent = document.createElement('div');
+    previewContent.id = UI_IDS.previewContent;
+    previewContent.className = 'st-pve-preview-content';
+    previewOverlay.appendChild(previewContent);
+
     document.body.appendChild(panel);
-    document.body.appendChild(toggleBtn);
+    document.body.appendChild(previewOverlay);
+    document.body.appendChild(bar);
 }
 
 function autoResizeTextarea(el) {
@@ -780,39 +960,18 @@ function autoResizeTextarea(el) {
     }
 }
 
-function renderPanel(groups, varNames, forceRebuild = false) {
-    ensureFloatingUi();
-    const toggleBtn = document.getElementById(UI_IDS.toggleBtn);
-    const panel = document.getElementById(UI_IDS.panel);
-    const body = document.getElementById(UI_IDS.body);
-    const tabVars = document.getElementById(UI_IDS.tabVars);
-    const tabPreview = document.getElementById(UI_IDS.tabPreview);
-    if (!toggleBtn || !panel || !body) return;
-
-    const settings = getSettings();
-    const shouldShow = Boolean(activeEditorEl) || Boolean(settings.forceShow);
-
-    if (!shouldShow) {
-        toggleBtn.style.display = 'none';
-        panel.style.display = 'none';
-        lastRenderSignature = '';
+if (!detected) {
+        activeEditorEl = null;
+        activeContainer = null;
+        lastCheckedEditor = null;
+        lastCheckedText = '';
+        currentPromptId = null;
+        currentBindings = [];
+        currentGroups = [];
+        currentVarNames = [];
+        renderPanel([], [], forceRebuild);
         return;
     }
-
-    const totalDefs = groups.reduce((acc, g) => acc + g.definitions.length, 0);
-
-    toggleBtn.style.display = 'inline-flex';
-    toggleBtn.classList.toggle('st-pve-active', Boolean(settings.expanded));
-
-    const labelSpan = toggleBtn.querySelector('.st-pve-toggle-label');
-    if (labelSpan) {
-        labelSpan.textContent = varNames.length > 0
-            ? `Upstream Vars (${totalDefs}/${varNames.length})`
-            : 'Upstream Vars (0)';
-    }
-
-    panel.style.display = settings.expanded ? 'flex' : 'none';
-    if (!settings.expanded) return;
 
     tabVars?.classList.toggle('st-pve-tab-active', activeTab === 'vars');
     tabPreview?.classList.toggle('st-pve-tab-active', activeTab === 'preview');
@@ -1004,6 +1163,8 @@ async function refreshPanel({ preserveUnsaved = true, forceRebuild = false } = {
     if (!detected) {
         activeEditorEl = null;
         activeContainer = null;
+        isPreviewOpen = false;
+        lastPreviewSignature = '';
         lastCheckedEditor = null;
         lastCheckedText = '';
         currentPromptId = null;
@@ -1102,7 +1263,12 @@ function installGlobalHooks() {
 
     document.addEventListener('click', (ev) => {
         const target = ev.target instanceof Element ? ev.target : null;
-        if (target && (target.closest(`#${UI_IDS.panel}`) || target.closest(`#${UI_IDS.toggleBtn}`))) {
+        if (
+            target &&
+            (target.closest(`#${UI_IDS.panel}`) ||
+                target.closest(`#${UI_IDS.bar}`) ||
+                target.closest(`#${UI_IDS.previewOverlay}`))
+        ) {
             return;
         }
 
@@ -1130,9 +1296,11 @@ function installGlobalHooks() {
             if (
                 m.target instanceof Element &&
                 (m.target.id === UI_IDS.panel ||
-                    m.target.id === UI_IDS.toggleBtn ||
+                    m.target.id === UI_IDS.bar ||
+                    m.target.id === UI_IDS.previewOverlay ||
                     m.target.closest(`#${UI_IDS.panel}`) ||
-                    m.target.closest(`#${UI_IDS.toggleBtn}`))
+                    m.target.closest(`#${UI_IDS.bar}`) ||
+                    m.target.closest(`#${UI_IDS.previewOverlay}`))
             ) {
                 continue;
             }
