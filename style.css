@@ -1,0 +1,208 @@
+#completion_prompt_manager_popup .completion_prompt_manager_popup_header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.st-pve-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.85em;
+    padding: 4px 8px;
+    margin-left: auto;
+    width: fit-content;
+}
+
+.st-pve-toggle-btn.st-pve-active {
+    border-color: var(--SmartThemeQuoteColor, #4a9eff);
+    box-shadow: 0 0 0 1px var(--SmartThemeQuoteColor, #4a9eff) inset;
+}
+
+.st-pve-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 6px 0 8px 0;
+    padding: 8px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    border-radius: 6px;
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.25));
+    max-height: 38vh;
+    overflow: hidden;
+    flex-shrink: 0;
+}
+
+.st-pve-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+}
+
+.st-pve-toolbar-title {
+    font-size: 0.85em;
+    font-weight: 600;
+    opacity: 0.9;
+}
+
+.st-pve-toolbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.st-pve-status {
+    font-size: 0.8em;
+    color: var(--SmartThemeQuoteColor, #e0af68);
+}
+
+.st-pve-apply-btn {
+    font-size: 0.8em;
+    padding: 3px 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    width: fit-content;
+}
+
+.st-pve-apply-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+.st-pve-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+
+.st-pve-empty {
+    font-size: 0.85em;
+    opacity: 0.7;
+    padding: 6px 2px;
+}
+
+.st-pve-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.st-pve-group-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.st-pve-var-name {
+    font-size: 0.85em;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.st-pve-count {
+    font-size: 0.78em;
+    opacity: 0.75;
+}
+
+.st-pve-count.st-pve-missing {
+    color: #e06c75;
+    opacity: 1;
+}
+
+.st-pve-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    background: rgba(0, 0, 0, 0.18);
+}
+
+.st-pve-card.st-pve-dirty {
+    border-color: var(--SmartThemeQuoteColor, #e0af68);
+}
+
+.st-pve-card.st-pve-overwritten {
+    opacity: 0.78;
+}
+
+.st-pve-card-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.st-pve-card-meta-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 0.8em;
+}
+
+.st-pve-badge {
+    font-family: monospace;
+    font-size: 0.85em;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: lowercase;
+}
+
+.st-pve-badge-setvar {
+    background: rgba(74, 158, 255, 0.22);
+    border: 1px solid rgba(74, 158, 255, 0.5);
+}
+
+.st-pve-badge-addvar {
+    background: rgba(72, 199, 142, 0.22);
+    border: 1px solid rgba(72, 199, 142, 0.5);
+}
+
+.st-pve-source {
+    font-weight: 500;
+    opacity: 0.9;
+}
+
+.st-pve-pill {
+    font-size: 0.8em;
+    padding: 1px 5px;
+    border-radius: 4px;
+}
+
+.st-pve-pill-warn {
+    background: rgba(224, 108, 117, 0.2);
+    border: 1px solid rgba(224, 108, 117, 0.45);
+}
+
+.st-pve-pill-muted {
+    background: rgba(255, 255, 255, 0.08);
+    opacity: 0.8;
+}
+
+.st-pve-revert-btn {
+    padding: 2px 6px;
+    font-size: 0.8em;
+    width: fit-content;
+}
+
+.st-pve-textarea {
+    width: 100%;
+    min-height: 54px;
+    resize: vertical;
+    font-family: monospace;
+    font-size: 0.88em;
+    line-height: 1.4;
+}
