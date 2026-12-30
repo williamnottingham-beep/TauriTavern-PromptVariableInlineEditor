@@ -1,0 +1,11 @@
+{
+    "display_name": "Prompt Variable Inline Editor",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "Custom",
+    "version": "1.0.0",
+    "description": "Toggleable inline editor inside Prompt Manager for viewing and editing upstream {{setvar::...}} and {{addvar::...}} definitions referenced via {{getvar::...}}."
+}
