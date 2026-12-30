@@ -956,16 +956,88 @@ function autoResizeTextarea(el) {
     }
 }
 
-if (!detected) {
-        activeEditorEl = null;
-        activeContainer = null;
-        lastCheckedEditor = null;
-        lastCheckedText = '';
-        currentPromptId = null;
-        currentBindings = [];
-        currentGroups = [];
-        currentVarNames = [];
-        renderPanel([], [], forceRebuild);
+function renderPreviewOverlay(groups, forceRebuild = false) {
+    const previewOverlay = document.getElementById(UI_IDS.previewOverlay);
+    const previewContent = document.getElementById(UI_IDS.previewContent);
+    if (!previewOverlay || !previewContent) return;
+
+    const shouldShow = Boolean(isPreviewOpen && activeEditorEl);
+    previewOverlay.style.display = shouldShow ? 'flex' : 'none';
+    if (!shouldShow) return;
+
+    const rawText = getEditorValue(activeEditorEl);
+    const sig = `${currentPromptId || ''}::${rawText}::${groups.map(g => g.definitions.map(d => `${d.id}=${d.sourceEnabled ? 1 : 0}:${d.editedValue}`).join('|')).join(';')}`;
+    if (!forceRebuild && sig === lastPreviewSignature && previewContent.childNodes.length > 0) {
+        return;
+    }
+    lastPreviewSignature = sig;
+
+    const prevScrollTop = previewContent.scrollTop;
+    const { parts } = buildResolvedPreviewParts(rawText, groups);
+    previewContent.innerHTML = '';
+
+    if (!rawText) {
+        previewContent.textContent = '(Empty prompt)';
+    } else {
+        const frag = document.createDocumentFragment();
+        for (const part of parts) {
+            if (part.type === 'resolved') {
+                const span = document.createElement('span');
+                span.className = 'st-pve-rendered-var';
+                span.title = `Resolved from {{getvar::${part.varName}}}`;
+                span.textContent = part.value;
+                frag.appendChild(span);
+            } else if (part.type === 'unresolved') {
+                const span = document.createElement('span');
+                span.className = 'st-pve-unresolved-var';
+                span.title = `Unresolved variable: ${part.varName}`;
+                span.textContent = part.value;
+                frag.appendChild(span);
+            } else {
+                frag.appendChild(document.createTextNode(part.value));
+            }
+        }
+        previewContent.appendChild(frag);
+    }
+
+    previewContent.scrollTop = prevScrollTop;
+}
+
+function renderPanel(groups, varNames, forceRebuild = false) {
+    const bar = document.getElementById(UI_IDS.bar);
+    const toggleBtn = document.getElementById(UI_IDS.toggleBtn);
+    const previewBtn = document.getElementById(UI_IDS.previewBtn);
+    const panel = document.getElementById(UI_IDS.panel);
+    const body = document.getElementById(UI_IDS.body);
+    const tabVars = document.getElementById(UI_IDS.tabVars);
+    const tabPreview = document.getElementById(UI_IDS.tabPreview);
+    if (!bar || !toggleBtn || !panel || !body) return;
+
+    const settings = getSettings();
+    const hasEditor = Boolean(activeEditorEl);
+    const shouldShowBar = hasEditor || Boolean(settings.forceShow);
+
+    bar.style.display = shouldShowBar ? 'inline-flex' : 'none';
+    toggleBtn.style.display = shouldShowBar ? 'inline-flex' : 'none';
+    toggleBtn.classList.toggle('st-pve-active', Boolean(settings.expanded && shouldShowBar));
+
+    const labelEl = toggleBtn.querySelector('.st-pve-toggle-label');
+    if (labelEl) {
+        labelEl.textContent = `Upstream Vars (${varNames.length})`;
+    }
+
+    if (previewBtn) {
+        previewBtn.style.display = shouldShowBar ? 'inline-flex' : 'none';
+        previewBtn.disabled = !hasEditor;
+        previewBtn.classList.toggle('st-pve-active', Boolean(isPreviewOpen && hasEditor));
+    }
+
+    renderPreviewOverlay(groups, forceRebuild);
+
+    const showPanel = Boolean(shouldShowBar && settings.expanded && !isPreviewOpen);
+    panel.style.display = showPanel ? 'flex' : 'none';
+    if (!showPanel) {
+        updateDirtyUi();
         return;
     }
 
@@ -1149,7 +1221,8 @@ if (!detected) {
     requestAnimationFrame(() => {
         body.scrollTop = prevScrollTop;
     });
-    updateDirtyUi()
+    updateDirtyUi();
+}
 
 async function refreshPanel({ preserveUnsaved = true, forceRebuild = false } = {}) {
     injectExtensionSettingsStatus();
