@@ -560,7 +560,7 @@ async function resolveBindings(promptId, currentText) {
     for (const list of defsByVar.values()) {
         let lastSetvarIdx = -1;
         for (let i = list.length - 1; i >= 0; i--) {
-            if (list[i].macroType === 'setvar') {
+            if (list[i].sourceEnabled && list[i].macroType === 'setvar') {
                 lastSetvarIdx = i;
                 break;
             }
@@ -1186,6 +1186,83 @@ async function commitDirtyBindings({ saveSettings = true, renderList = true } = 
     return appliedCount;
 }
 
+async function togglePromptEnabled(promptId, nextEnabled) {
+    if (!promptId) return false;
+    const ctx = getContext();
+    const settings = ctx?.chatCompletionSettings;
+    const pm = await getPromptManager();
+
+    if (pm?.configuration?.toggleDisabled?.includes?.(promptId)) {
+        if (typeof toastr !== 'undefined') {
+            toastr.warning('This prompt cannot be toggled.');
+        }
+        return false;
+    }
+
+    let updated = false;
+    const activeChar = pm?.activeCharacter ?? { id: pm?.configuration?.promptOrder?.dummyId ?? 100001 };
+
+    if (pm && typeof pm.getPromptOrderEntry === 'function') {
+        const entry = pm.getPromptOrderEntry(activeChar, promptId);
+        if (entry) {
+            entry.enabled = Boolean(nextEnabled);
+            updated = true;
+        }
+    }
+
+    if (!updated && pm && typeof pm.getPromptOrderForCharacter === 'function') {
+        const order = pm.getPromptOrderForCharacter(activeChar) || [];
+        const entry = order.find(o => o?.identifier === promptId);
+        if (entry) {
+            entry.enabled = Boolean(nextEnabled);
+            updated = true;
+        }
+    }
+
+    if (!updated && Array.isArray(settings?.prompt_order)) {
+        const dummyId = pm?.configuration?.promptOrder?.dummyId ?? 100001;
+        const charId = activeChar?.id ?? dummyId;
+        const orderGroup =
+            settings.prompt_order.find(o => o.character_id === charId) ||
+            settings.prompt_order.find(o => o.character_id === dummyId) ||
+            settings.prompt_order.find(o => o.character_id === 100001) ||
+            settings.prompt_order.find(o => o.character_id === 100000) ||
+            settings.prompt_order[0];
+        const settingsEntry = orderGroup?.order?.find(o => o?.identifier === promptId);
+        if (settingsEntry) {
+            settingsEntry.enabled = Boolean(nextEnabled);
+            updated = true;
+        }
+    }
+
+    if (!updated) {
+        console.warn('[PromptVarEditor] Could not find prompt_order entry for', promptId);
+        if (typeof toastr !== 'undefined') {
+            toastr.warning('Could not locate prompt toggle entry in the active prompt order.');
+        }
+        return false;
+    }
+
+    if (pm?.tokenHandler?.getCounts) {
+        const counts = pm.tokenHandler.getCounts();
+        if (counts) counts[promptId] = null;
+    }
+
+    if (typeof pm?.saveServiceSettings === 'function') {
+        await pm.saveServiceSettings();
+    } else {
+        ctx?.saveSettingsDebounced?.();
+    }
+
+    if (typeof pm?.render === 'function') {
+        pm.render();
+    } else if (typeof pm?.renderDebounced === 'function') {
+        pm.renderDebounced();
+    }
+
+    return true;
+}
+
 /* ---------------- Floating Overlay UI ---------------- */
 
 function isolateFromOutsideClose(el) {
@@ -1514,7 +1591,7 @@ function renderPanel(groups, varNames, forceRebuild = false) {
     tabPreview?.classList.toggle('st-pve-tab-active', activeTab === 'preview');
 
     const signature = activeTab === 'preview'
-        ? `preview::${currentPromptId || ''}::${getEditorValue(activeEditorEl)}::${groups.map(g => g.definitions.map(d => `${d.id}=${d.editedValue}`).join('|')).join(';')}`
+        ? `preview::${currentPromptId || ''}::${getEditorValue(activeEditorEl)}::${groups.map(g => g.definitions.map(d => `${d.id}=${d.sourceEnabled ? 1 : 0}:${d.editedValue}`).join('|')).join(';')}`
         : `vars::${currentPromptId || ''}::${activeEditorEl ? '1' : '0'}::${groups.map(g => `${g.varName}:${g.definitions.map(d => `${d.id}:${d.originalValue}:${d.overwritten ? 1 : 0}:${d.sourceEnabled ? 1 : 0}`).join('|')}`).join(';')}`;
 
     if (!forceRebuild && signature === lastRenderSignature && body.childElementCount > 0) {
@@ -1609,6 +1686,7 @@ function renderPanel(groups, varNames, forceRebuild = false) {
             const card = document.createElement('div');
             card.className = 'st-pve-card';
             if (def.overwritten) card.classList.add('st-pve-overwritten');
+            if (!def.sourceEnabled) card.classList.add('st-pve-disabled');
 
             const meta = document.createElement('div');
             meta.className = 'st-pve-card-meta';
@@ -1642,13 +1720,45 @@ function renderPanel(groups, varNames, forceRebuild = false) {
 
             meta.appendChild(leftMeta);
 
+            const actions = document.createElement('div');
+            actions.className = 'st-pve-card-actions';
+
             const revertBtn = document.createElement('button');
             revertBtn.type = 'button';
             revertBtn.className = 'menu_button st-pve-revert-btn';
             revertBtn.title = 'Revert changes to this variable';
             revertBtn.innerHTML = '<i class="fa-solid fa-rotate-left"></i>';
             revertBtn.style.visibility = def.editedValue !== def.originalValue ? 'visible' : 'hidden';
-            meta.appendChild(revertBtn);
+            actions.appendChild(revertBtn);
+
+            if (!def.isCurrentPrompt) {
+                const promptToggleBtn = document.createElement('button');
+                promptToggleBtn.type = 'button';
+                promptToggleBtn.className = `menu_button st-pve-prompt-toggle ${def.sourceEnabled ? 'st-pve-prompt-on' : 'st-pve-prompt-off'}`;
+                promptToggleBtn.setAttribute('aria-pressed', def.sourceEnabled ? 'true' : 'false');
+                promptToggleBtn.title = def.sourceEnabled
+                    ? `Turn off prompt "${def.sourcePromptName}"`
+                    : `Turn on prompt "${def.sourcePromptName}"`;
+                promptToggleBtn.innerHTML = def.sourceEnabled
+                    ? '<i class="fa-solid fa-toggle-on"></i> <span>On</span>'
+                    : '<i class="fa-solid fa-toggle-off"></i> <span>Off</span>';
+
+                promptToggleBtn.addEventListener('click', async () => {
+                    promptToggleBtn.disabled = true;
+                    try {
+                        const ok = await togglePromptEnabled(def.sourcePromptId, !def.sourceEnabled);
+                        if (ok) {
+                            await refreshPanel({ preserveUnsaved: true, forceRebuild: true });
+                        }
+                    } finally {
+                        promptToggleBtn.disabled = false;
+                    }
+                });
+
+                actions.appendChild(promptToggleBtn);
+            }
+
+            meta.appendChild(actions);
 
             card.appendChild(meta);
 
