@@ -35,6 +35,9 @@ let currentGroups = [];
 let currentVarNames = [];
 let activeTab = 'vars'; // 'vars' | 'preview'
 let scanTimer = null;
+let lastRenderSignature = '';
+let lastCheckedEditor = null;
+let lastCheckedText = '';
 
 console.log('[PromptVarEditor] Script parsed');
 
@@ -647,6 +650,14 @@ async function commitDirtyBindings({ saveSettings = true, renderList = true } = 
 
 /* ---------------- Floating Overlay UI ---------------- */
 
+function isolateFromOutsideClose(el) {
+    for (const evtName of ['pointerdown', 'mousedown', 'mouseup', 'click', 'touchstart', 'touchend', 'focusin']) {
+        el.addEventListener(evtName, (ev) => {
+            ev.stopPropagation();
+        }, false);
+    }
+}
+
 function ensureFloatingUi() {
     if (document.getElementById(UI_IDS.toggleBtn)) return;
 
@@ -658,17 +669,25 @@ function ensureFloatingUi() {
     toggleBtn.title = 'Toggle inline editor for upstream {{setvar}} / {{addvar}} definitions';
     toggleBtn.innerHTML = '<i class="fa-solid fa-code-branch"></i> <span class="st-pve-toggle-label">Upstream Vars (0)</span>';
 
+    // Prevent stealing focus from the editor or bubbling to click-outside handlers
+    toggleBtn.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+    });
+    isolateFromOutsideClose(toggleBtn);
+
     toggleBtn.addEventListener('click', () => {
         const settings = getSettings();
         settings.expanded = !settings.expanded;
         saveExtensionSettings();
-        refreshPanel({ preserveUnsaved: true });
+        refreshPanel({ preserveUnsaved: true, forceRebuild: true });
     });
 
     const panel = document.createElement('div');
     panel.id = UI_IDS.panel;
     panel.className = 'st-pve-floating-panel';
     panel.style.display = 'none';
+    isolateFromOutsideClose(panel);
 
     const toolbar = document.createElement('div');
     toolbar.className = 'st-pve-toolbar';
@@ -683,7 +702,7 @@ function ensureFloatingUi() {
     tabVars.textContent = 'Edit Variables';
     tabVars.addEventListener('click', () => {
         activeTab = 'vars';
-        renderPanel(currentGroups, currentVarNames);
+        renderPanel(currentGroups, currentVarNames, true);
     });
 
     const tabPreview = document.createElement('button');
@@ -693,7 +712,7 @@ function ensureFloatingUi() {
     tabPreview.textContent = 'Resolved Preview';
     tabPreview.addEventListener('click', () => {
         activeTab = 'preview';
-        renderPanel(currentGroups, currentVarNames);
+        renderPanel(currentGroups, currentVarNames, true);
     });
 
     tabs.appendChild(tabVars);
@@ -717,7 +736,7 @@ function ensureFloatingUi() {
     applyBtn.addEventListener('click', async () => {
         const count = await commitDirtyBindings({ saveSettings: true, renderList: true });
         if (count > 0) {
-            await refreshPanel({ preserveUnsaved: false });
+            await refreshPanel({ preserveUnsaved: false, forceRebuild: true });
             if (typeof toastr !== 'undefined') {
                 toastr.success(`Updated ${count} upstream variable definition${count > 1 ? 's' : ''}.`);
             }
@@ -752,11 +771,16 @@ function ensureFloatingUi() {
 }
 
 function autoResizeTextarea(el) {
+    const scrollParent = el.closest(`#${UI_IDS.body}`);
+    const prevScrollTop = scrollParent ? scrollParent.scrollTop : 0;
     el.style.height = 'auto';
     el.style.height = `${Math.min(Math.max(el.scrollHeight + 2, 54), 240)}px`;
+    if (scrollParent) {
+        scrollParent.scrollTop = prevScrollTop;
+    }
 }
 
-function renderPanel(groups, varNames) {
+function renderPanel(groups, varNames, forceRebuild = false) {
     ensureFloatingUi();
     const toggleBtn = document.getElementById(UI_IDS.toggleBtn);
     const panel = document.getElementById(UI_IDS.panel);
@@ -771,6 +795,7 @@ function renderPanel(groups, varNames) {
     if (!shouldShow) {
         toggleBtn.style.display = 'none';
         panel.style.display = 'none';
+        lastRenderSignature = '';
         return;
     }
 
@@ -792,6 +817,17 @@ function renderPanel(groups, varNames) {
     tabVars?.classList.toggle('st-pve-tab-active', activeTab === 'vars');
     tabPreview?.classList.toggle('st-pve-tab-active', activeTab === 'preview');
 
+    const signature = activeTab === 'preview'
+        ? `preview::${currentPromptId || ''}::${getEditorValue(activeEditorEl)}::${groups.map(g => g.definitions.map(d => `${d.id}=${d.editedValue}`).join('|')).join(';')}`
+        : `vars::${currentPromptId || ''}::${activeEditorEl ? '1' : '0'}::${groups.map(g => `${g.varName}:${g.definitions.map(d => `${d.id}:${d.originalValue}:${d.overwritten ? 1 : 0}:${d.sourceEnabled ? 1 : 0}`).join('|')}`).join(';')}`;
+
+    if (!forceRebuild && signature === lastRenderSignature && body.childElementCount > 0) {
+        updateDirtyUi();
+        return;
+    }
+    lastRenderSignature = signature;
+
+    const prevScrollTop = body.scrollTop;
     body.innerHTML = '';
 
     if (activeTab === 'preview') {
@@ -955,26 +991,34 @@ function renderPanel(groups, varNames) {
         body.appendChild(groupEl);
     }
 
+    requestAnimationFrame(() => {
+        body.scrollTop = prevScrollTop;
+    });
     updateDirtyUi();
 }
 
-async function refreshPanel({ preserveUnsaved = true } = {}) {
+async function refreshPanel({ preserveUnsaved = true, forceRebuild = false } = {}) {
     injectExtensionSettingsStatus();
     const detected = findVisiblePromptEditor();
 
     if (!detected) {
         activeEditorEl = null;
         activeContainer = null;
+        lastCheckedEditor = null;
+        lastCheckedText = '';
         currentPromptId = null;
         currentBindings = [];
         currentGroups = [];
         currentVarNames = [];
-        renderPanel([], []);
+        renderPanel([], [], forceRebuild);
         return;
     }
 
     activeEditorEl = detected.editorEl;
     activeContainer = detected.container;
+    const editorText = getEditorValue(activeEditorEl);
+    lastCheckedEditor = activeEditorEl;
+    lastCheckedText = editorText;
 
     const promptId = findPromptIdForEditor(activeEditorEl, activeContainer);
     const prevEdits = new Map();
@@ -988,7 +1032,7 @@ async function refreshPanel({ preserveUnsaved = true } = {}) {
     }
 
     currentPromptId = promptId;
-    const { varNames, groups } = await resolveBindings(promptId, getEditorValue(activeEditorEl));
+    const { varNames, groups } = await resolveBindings(promptId, editorText);
 
     currentVarNames = varNames;
     currentGroups = groups;
@@ -1003,7 +1047,7 @@ async function refreshPanel({ preserveUnsaved = true } = {}) {
         }
     }
 
-    renderPanel(groups, varNames);
+    renderPanel(groups, varNames, forceRebuild);
 }
 
 function scheduleScan(preserveUnsaved = true, delay = 140) {
@@ -1057,8 +1101,13 @@ function installGlobalHooks() {
     }, true);
 
     document.addEventListener('click', (ev) => {
-        const btn = ev.target instanceof Element ? ev.target.closest('button, a') : null;
-        if (!btn || btn.closest(`#${UI_IDS.panel}`) || btn.id === UI_IDS.toggleBtn) {
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (target && (target.closest(`#${UI_IDS.panel}`) || target.closest(`#${UI_IDS.toggleBtn}`))) {
+            return;
+        }
+
+        const btn = target ? target.closest('button, a') : null;
+        if (!btn) {
             scheduleScan(true, 220);
             return;
         }
@@ -1078,7 +1127,13 @@ function installGlobalHooks() {
 
     const domObserver = new MutationObserver((mutations) => {
         for (const m of mutations) {
-            if (m.target instanceof Element && (m.target.id === UI_IDS.panel || m.target.closest(`#${UI_IDS.panel}`))) {
+            if (
+                m.target instanceof Element &&
+                (m.target.id === UI_IDS.panel ||
+                    m.target.id === UI_IDS.toggleBtn ||
+                    m.target.closest(`#${UI_IDS.panel}`) ||
+                    m.target.closest(`#${UI_IDS.toggleBtn}`))
+            ) {
                 continue;
             }
             scheduleScan(true, 220);
@@ -1087,9 +1142,13 @@ function installGlobalHooks() {
     });
     domObserver.observe(document.body, { childList: true, subtree: true });
 
-    // Light fallback poll in case a UI swaps visibility purely via CSS classes
+    // Light fallback poll: only refresh if editor presence or text changed
     setInterval(() => {
-        if (!document.hidden) {
+        if (document.hidden) return;
+        const detected = findVisiblePromptEditor();
+        const nextEl = detected ? detected.editorEl : null;
+        const nextText = nextEl ? getEditorValue(nextEl) : '';
+        if (nextEl !== lastCheckedEditor || nextText !== lastCheckedText) {
             refreshPanel({ preserveUnsaved: true });
         }
     }, 1000);
