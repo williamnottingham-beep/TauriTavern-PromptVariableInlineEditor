@@ -1,7 +1,3 @@
-
-
-
-
 'use strict';
 
 const EXTENSION_KEY = 'promptVarEditor';
@@ -1153,8 +1149,7 @@ if (!detected) {
     requestAnimationFrame(() => {
         body.scrollTop = prevScrollTop;
     });
-    updateDirtyUi();
-}
+    updateDirtyUi()
 
 async function refreshPanel({ preserveUnsaved = true, forceRebuild = false } = {}) {
     injectExtensionSettingsStatus();
