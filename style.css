@@ -1,37 +1,55 @@
-#completion_prompt_manager_popup .completion_prompt_manager_popup_header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-}
-
-.st-pve-toggle-btn {
+.st-pve-floating-toggle {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 2147483001;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: 0.85em;
-    padding: 4px 8px;
-    margin-left: auto;
-    width: fit-content;
+    gap: 7px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.25));
+    background: var(--SmartThemeBlurTintColor, rgba(24, 27, 34, 0.92));
+    color: var(--SmartThemeBodyColor, #e6e8ee);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    white-space: nowrap;
 }
 
-.st-pve-toggle-btn.st-pve-active {
+.st-pve-floating-toggle:hover {
     border-color: var(--SmartThemeQuoteColor, #4a9eff);
-    box-shadow: 0 0 0 1px var(--SmartThemeQuoteColor, #4a9eff) inset;
 }
 
-.st-pve-panel {
+.st-pve-floating-toggle.st-pve-active {
+    border-color: var(--SmartThemeQuoteColor, #4a9eff);
+    box-shadow: 0 0 0 1px var(--SmartThemeQuoteColor, #4a9eff) inset, 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.st-pve-floating-panel {
+    position: fixed;
+    bottom: 62px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 2147483000;
+    width: min(760px, calc(100vw - 24px));
+    max-height: 58vh;
     display: flex;
     flex-direction: column;
     gap: 8px;
-    margin: 6px 0 8px 0;
-    padding: 8px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
-    border-radius: 6px;
-    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.25));
-    max-height: 38vh;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.22));
+    background: var(--SmartThemeBlurTintColor, rgba(22, 25, 32, 0.96));
+    color: var(--SmartThemeBodyColor, #e6e8ee);
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
     overflow: hidden;
-    flex-shrink: 0;
 }
 
 .st-pve-toolbar {
@@ -40,14 +58,14 @@
     justify-content: space-between;
     gap: 8px;
     flex-wrap: wrap;
-    padding-bottom: 6px;
-    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
 }
 
 .st-pve-toolbar-title {
-    font-size: 0.85em;
+    font-size: 13px;
     font-weight: 600;
-    opacity: 0.9;
+    opacity: 0.95;
 }
 
 .st-pve-toolbar-actions {
@@ -57,13 +75,14 @@
 }
 
 .st-pve-status {
-    font-size: 0.8em;
+    font-size: 12px;
     color: var(--SmartThemeQuoteColor, #e0af68);
 }
 
-.st-pve-apply-btn {
-    font-size: 0.8em;
-    padding: 3px 8px;
+.st-pve-apply-btn,
+.st-pve-close-btn {
+    font-size: 12px;
+    padding: 4px 9px;
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -80,13 +99,13 @@
     flex-direction: column;
     gap: 10px;
     overflow-y: auto;
-    padding-right: 2px;
+    padding-right: 3px;
 }
 
 .st-pve-empty {
-    font-size: 0.85em;
-    opacity: 0.7;
-    padding: 6px 2px;
+    font-size: 13px;
+    opacity: 0.75;
+    padding: 8px 2px;
 }
 
 .st-pve-group {
@@ -103,14 +122,14 @@
 }
 
 .st-pve-var-name {
-    font-size: 0.85em;
+    font-size: 12.5px;
     padding: 2px 6px;
     border-radius: 4px;
     background: rgba(255, 255, 255, 0.08);
 }
 
 .st-pve-count {
-    font-size: 0.78em;
+    font-size: 12px;
     opacity: 0.75;
 }
 
@@ -123,10 +142,10 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    padding: 6px 8px;
-    border-radius: 5px;
+    padding: 7px 9px;
+    border-radius: 6px;
     border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
-    background: rgba(0, 0, 0, 0.18);
+    background: rgba(0, 0, 0, 0.22);
 }
 
 .st-pve-card.st-pve-dirty {
@@ -149,12 +168,12 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 6px;
-    font-size: 0.8em;
+    font-size: 12px;
 }
 
 .st-pve-badge {
     font-family: monospace;
-    font-size: 0.85em;
+    font-size: 11px;
     font-weight: 700;
     padding: 1px 6px;
     border-radius: 4px;
@@ -173,11 +192,11 @@
 
 .st-pve-source {
     font-weight: 500;
-    opacity: 0.9;
+    opacity: 0.92;
 }
 
 .st-pve-pill {
-    font-size: 0.8em;
+    font-size: 11px;
     padding: 1px 5px;
     border-radius: 4px;
 }
@@ -189,12 +208,12 @@
 
 .st-pve-pill-muted {
     background: rgba(255, 255, 255, 0.08);
-    opacity: 0.8;
+    opacity: 0.85;
 }
 
 .st-pve-revert-btn {
     padding: 2px 6px;
-    font-size: 0.8em;
+    font-size: 12px;
     width: fit-content;
 }
 
@@ -203,6 +222,6 @@
     min-height: 54px;
     resize: vertical;
     font-family: monospace;
-    font-size: 0.88em;
+    font-size: 12.5px;
     line-height: 1.4;
 }
