@@ -525,12 +525,152 @@ const PVE_STRIP_TOKEN = '\uE000PVE_STRIP\uE001';
 const PVE_MARK_START = '\uE000PVE_M:';
 const PVE_MARK_MID = '\uE001';
 const PVE_MARK_END = '\uE000PVE_E\uE001';
+const PVE_LINE_START = '\uE003';
+const PVE_LINE_END = '\uE002';
 
 function stripStandaloneMacroLines(text) {
     return text
         .replace(/(?:^|(?<=\n))[ \t]*(?:\uE000PVE_STRIP\uE001[ \t]*)+\n/g, '')
         .replace(/\n[ \t]*(?:\uE000PVE_STRIP\uE001[ \t]*)+$/g, '')
         .replace(/\uE000PVE_STRIP\uE001/g, '');
+}
+
+function getMacroTagInfo(inner) {
+    const trimmed = inner.trim();
+    if (!trimmed) return { name: '', isClosing: false, isComment: false, openMulti: false };
+    if (trimmed === '///') return { name: '//', isClosing: true, isComment: true, openMulti: false };
+    if (trimmed.startsWith('//')) return { name: '//', isClosing: false, isComment: true, openMulti: trimmed === '//' };
+    let rest = trimmed;
+    let isClosing = false;
+    while (rest.length > 0 && '/#!?>~'.includes(rest[0])) {
+        if (rest[0] === '/') isClosing = true;
+        rest = rest.slice(1).trimStart();
+    }
+    const m = rest.match(/^([^\s:]+)/);
+    return { name: m ? m[1].toLowerCase() : '', isClosing, isComment: false, openMulti: false };
+}
+
+function markDroppableMacroLines(text, markers = []) {
+    if (!text) return '';
+    const tokens = [];
+    const macros = findBalancedMacros(text, 0, text.length);
+    for (const m of macros) {
+        const inner = text.slice(m.innerStart, m.innerEnd);
+        tokens.push({ kind: 'macro', start: m.start, end: m.end, ...getMacroTagInfo(inner) });
+    }
+    const markRe = /\uE000PVE_M:(\d+)\uE001([\s\S]*?)\uE000PVE_E\uE001/g;
+    let mm;
+    while ((mm = markRe.exec(text)) !== null) {
+        const idx = Number.parseInt(mm[1], 10);
+        const info = markers[idx];
+        tokens.push({ kind: 'pve', start: mm.index, end: markRe.lastIndex, isUnresolved: info?.type === 'unresolved' });
+    }
+    tokens.sort((a, b) => a.start - b.start);
+    if (tokens.length === 0) return text;
+
+    const openerIndices = new Set();
+    const closerIndices = new Set();
+    const openStack = [];
+    for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t.kind !== 'macro') continue;
+        if (t.isClosing) {
+            for (let j = openStack.length - 1; j >= 0; j--) {
+                if (openStack[j].name === t.name) {
+                    openerIndices.add(openStack[j].idx);
+                    closerIndices.add(i);
+                    openStack.length = j;
+                    break;
+                }
+            }
+        } else if (t.name && t.name !== 'else' && (!t.isComment || t.openMulti)) {
+            openStack.push({ idx: i, name: t.name });
+        }
+    }
+
+    const lines = text.split('\n');
+    let offset = 0;
+    let tokIdx = 0;
+    let scopeDepth = 0;
+    let pendingStart = false;
+    const outLines = [];
+
+    for (let li = 0; li < lines.length; li++) {
+        let line = lines[li];
+        const lineStart = offset;
+        const lineEnd = offset + line.length;
+        offset = lineEnd + 1;
+
+        while (tokIdx < tokens.length && tokens[tokIdx].end <= lineStart) {
+            tokIdx++;
+        }
+
+        let cursor = lineStart;
+        let hasPlainText = false;
+        let hasEligible = false;
+        let hasSkip = false;
+        const startedAtZero = scopeDepth === 0 && !pendingStart;
+
+        let k = tokIdx;
+        while (k < tokens.length && tokens[k].start <= lineEnd) {
+            const t = tokens[k];
+            const insideSpan = scopeDepth > 0 || pendingStart || (t.start < lineStart && t.end > lineStart);
+            if (t.start > cursor && !insideSpan) {
+                const gap = text.slice(cursor, Math.min(t.start, lineEnd));
+                if (/[^ \t]/.test(gap)) hasPlainText = true;
+            }
+
+            if (t.kind === 'macro') {
+                if (t.name === 'trim' || t.name === 'newline' || t.name === 'space') {
+                    hasSkip = true;
+                }
+                if (openerIndices.has(k) && t.start >= lineStart && t.start <= lineEnd) {
+                    scopeDepth++;
+                }
+                if (closerIndices.has(k) && t.end >= lineStart && t.end <= lineEnd) {
+                    scopeDepth = Math.max(0, scopeDepth - 1);
+                }
+                hasEligible = true;
+            } else if (t.kind === 'pve') {
+                if (t.isUnresolved) {
+                    hasSkip = true;
+                } else {
+                    hasEligible = true;
+                }
+            }
+
+            if (t.start >= lineStart && t.end > lineEnd) {
+                pendingStart = true;
+            } else if (pendingStart && t.start < lineStart && t.end <= lineEnd) {
+                pendingStart = false;
+            }
+
+            cursor = Math.max(cursor, Math.min(t.end, lineEnd));
+            k++;
+        }
+
+        if (cursor < lineEnd && scopeDepth === 0 && !pendingStart) {
+            const tail = text.slice(cursor, lineEnd);
+            if (/[^ \t]/.test(tail)) hasPlainText = true;
+        }
+
+        const endedAtZero = scopeDepth === 0 && !pendingStart;
+        const addStart = startedAtZero && hasEligible && !hasPlainText && !hasSkip;
+        const addEnd = endedAtZero && hasEligible && !hasPlainText && !hasSkip;
+
+        if (addStart) line = PVE_LINE_START + line;
+        if (addEnd) line = line + PVE_LINE_END;
+        outLines.push(line);
+    }
+
+    return outLines.join('\n');
+}
+
+function cleanupDroppedMacroLines(text) {
+    return text
+        .replace(/(?:^|(?<=\n))[ \t]*\uE003[ \t]*(?:\uE000PVE_M:\d+\uE001[ \t]*\uE000PVE_E\uE001[ \t]*)*\uE002\n/g, '')
+        .replace(/\n[ \t]*\uE003[ \t]*(?:\uE000PVE_M:\d+\uE001[ \t]*\uE000PVE_E\uE001[ \t]*)*\uE002$/g, '')
+        .replace(/[\uE002\uE003]/g, '');
 }
 
 function evaluateBuiltInMacrosFallback(text, evaluatedMap, ctx) {
@@ -708,8 +848,8 @@ function buildEvaluatedVarMap(rawMap, ctx) {
         if (visiting.has(varName)) return rawMap.get(varName);
 
         visiting.add(varName);
-        const expanded = resolveRawVarsOnly(rawMap.get(varName), 0);
-        const evaluated = evaluateSillyTavernMacros(expanded, evaluatedMap, ctx);
+        const expanded = markDroppableMacroLines(resolveRawVarsOnly(rawMap.get(varName), 0));
+        const evaluated = cleanupDroppedMacroLines(evaluateSillyTavernMacros(expanded, evaluatedMap, ctx));
         visiting.delete(varName);
         evaluatedMap.set(varName, evaluated);
         return evaluated;
@@ -817,9 +957,9 @@ function buildResolvedPreviewParts(rawText, groups) {
     }
 
     prepared += normalized.slice(cursor);
-    prepared = stripStandaloneMacroLines(prepared);
+    prepared = markDroppableMacroLines(stripStandaloneMacroLines(prepared), markers);
 
-    const evaluatedText = evaluateSillyTavernMacros(prepared, evaluatedMap, ctx);
+    const evaluatedText = cleanupDroppedMacroLines(evaluateSillyTavernMacros(prepared, evaluatedMap, ctx));
 
     const parts = [];
     let plainText = '';
