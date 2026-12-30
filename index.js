@@ -521,29 +521,232 @@ function buildResolvedMap(groups) {
     return resolvedMap;
 }
 
+const PVE_STRIP_TOKEN = '\uE000PVE_STRIP\uE001';
+const PVE_MARK_START = '\uE000PVE_M:';
+const PVE_MARK_MID = '\uE001';
+const PVE_MARK_END = '\uE000PVE_E\uE001';
+
+function stripStandaloneMacroLines(text) {
+    return text
+        .replace(/(?:^|(?<=\n))[ \t]*(?:\uE000PVE_STRIP\uE001[ \t]*)+\n/g, '')
+        .replace(/\n[ \t]*(?:\uE000PVE_STRIP\uE001[ \t]*)+$/g, '')
+        .replace(/\uE000PVE_STRIP\uE001/g, '');
+}
+
+function evaluateBuiltInMacrosFallback(text, evaluatedMap, ctx) {
+    if (!text) return '';
+    let out = text;
+    const globalVars = ctx?.extensionSettings?.variables?.global || {};
+
+    for (let pass = 0; pass < 4; pass++) {
+        const prev = out;
+        const macros = findBalancedMacros(out, 0, out.length);
+        if (macros.length === 0) break;
+
+        let next = '';
+        let cursor = 0;
+
+        for (const m of macros) {
+            next += out.slice(cursor, m.start);
+            const rawInner = out.slice(m.innerStart, m.innerEnd);
+            const trimmedInner = rawInner.trim();
+
+            if (/^\/\//.test(trimmedInner)) {
+                cursor = m.end;
+                continue;
+            }
+
+            const seps = getTopLevelColonSeparators(out, m.innerStart, m.innerEnd, 2);
+            const name = (seps.length >= 1 ? out.slice(m.innerStart, seps[0]) : trimmedInner).trim().toLowerCase();
+
+            if (name === 'noop') {
+                cursor = m.end;
+                continue;
+            }
+            if (name === 'newline') {
+                const countArg = seps.length >= 1 ? Number.parseInt(out.slice(seps[0] + 2, m.innerEnd).trim(), 10) : 1;
+                next += '\n'.repeat(Number.isFinite(countArg) && countArg > 0 ? Math.min(countArg, 50) : 1);
+                cursor = m.end;
+                continue;
+            }
+            if (name === 'space') {
+                const countArg = seps.length >= 1 ? Number.parseInt(out.slice(seps[0] + 2, m.innerEnd).trim(), 10) : 1;
+                next += ' '.repeat(Number.isFinite(countArg) && countArg > 0 ? Math.min(countArg, 100) : 1);
+                cursor = m.end;
+                continue;
+            }
+            if (name === 'user') {
+                next += ctx?.name1 ?? 'User';
+                cursor = m.end;
+                continue;
+            }
+            if (name === 'char') {
+                next += ctx?.name2 ?? '';
+                cursor = m.end;
+                continue;
+            }
+            if (name === 'getglobalvar' && seps.length >= 1) {
+                const gName = out.slice(seps[0] + 2, m.innerEnd).trim();
+                next += globalVars[gName] ?? '';
+                cursor = m.end;
+                continue;
+            }
+            if (trimmedInner.startsWith('.') && evaluatedMap) {
+                const shortName = trimmedInner.slice(1).trim();
+                if (evaluatedMap.has(shortName)) {
+                    next += evaluatedMap.get(shortName);
+                    cursor = m.end;
+                    continue;
+                }
+            }
+
+            next += out.slice(m.start, m.end);
+            cursor = m.end;
+        }
+
+        next += out.slice(cursor);
+        out = next;
+        if (out === prev) break;
+    }
+
+    out = out.replace(/\n*\{\{\s*trim\s*\}\}\n*/gi, '');
+    if (ctx?.name1) out = out.replace(/<USER>/gi, ctx.name1);
+    if (ctx?.name2) out = out.replace(/<BOT>/gi, ctx.name2);
+    return out;
+}
+
+function evaluateSillyTavernMacros(text, evaluatedMap, ctx = getContext()) {
+    if (!text) return '';
+    const normalized = text.replace(/\r\n?/g, '\n');
+
+    if (typeof ctx?.substituteParams === 'function') {
+        const hasChatMeta = Boolean(ctx.chatMetadata && typeof ctx.chatMetadata === 'object');
+        const hadVarsProp = hasChatMeta && Object.prototype.hasOwnProperty.call(ctx.chatMetadata, 'variables');
+        const prevVars = hasChatMeta && ctx.chatMetadata.variables && typeof ctx.chatMetadata.variables === 'object'
+            ? { ...ctx.chatMetadata.variables }
+            : undefined;
+
+        try {
+            if (hasChatMeta) {
+                const tempVars = prevVars ? { ...prevVars } : {};
+                if (evaluatedMap) {
+                    for (const [k, v] of evaluatedMap.entries()) {
+                        tempVars[k] = v;
+                    }
+                }
+                ctx.chatMetadata.variables = tempVars;
+            }
+            const substituted = ctx.substituteParams(normalized);
+            if (typeof substituted === 'string') {
+                return substituted.replace(/\r\n?/g, '\n');
+            }
+        } catch (err) {
+            console.warn('[PromptVarEditor] substituteParams failed; using fallback macro evaluator', err);
+        } finally {
+            if (hasChatMeta) {
+                if (hadVarsProp) {
+                    ctx.chatMetadata.variables = prevVars;
+                } else {
+                    delete ctx.chatMetadata.variables;
+                }
+            }
+        }
+    }
+
+    return evaluateBuiltInMacrosFallback(normalized, evaluatedMap, ctx);
+}
+
+function buildEvaluatedVarMap(rawMap, ctx) {
+    const evaluatedMap = new Map();
+    const visiting = new Set();
+
+    function resolveRawVarsOnly(text, depth = 0) {
+        if (!text || depth > 8) return text;
+        const normalized = text.replace(/\r\n?/g, '\n');
+        const macros = findBalancedMacros(normalized, 0, normalized.length);
+        if (macros.length === 0) return normalized;
+
+        let out = '';
+        let cursor = 0;
+
+        for (const m of macros) {
+            out += normalized.slice(cursor, m.start);
+            const seps = getTopLevelColonSeparators(normalized, m.innerStart, m.innerEnd, 2);
+            const macroName = seps.length >= 1 ? normalized.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
+
+            if (macroName === 'setvar' || macroName === 'addvar') {
+                out += PVE_STRIP_TOKEN;
+                cursor = m.end;
+                continue;
+            }
+
+            let varName = null;
+            if (macroName === 'getvar' && seps.length >= 1) {
+                varName = normalized.slice(seps[0] + 2, m.innerEnd).trim();
+            } else {
+                const inner = normalized.slice(m.innerStart, m.innerEnd);
+                const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
+                if (legacy) varName = legacy[1].trim();
+            }
+
+            if (varName !== null && rawMap.has(varName)) {
+                out += getEvaluated(varName);
+            } else {
+                const innerResolved = resolveRawVarsOnly(normalized.slice(m.innerStart, m.innerEnd), depth + 1);
+                out += `{{${innerResolved}}}`;
+            }
+            cursor = m.end;
+        }
+
+        out += normalized.slice(cursor);
+        return stripStandaloneMacroLines(out);
+    }
+
+    function getEvaluated(varName) {
+        if (evaluatedMap.has(varName)) return evaluatedMap.get(varName);
+        if (!rawMap.has(varName)) return undefined;
+        if (visiting.has(varName)) return rawMap.get(varName);
+
+        visiting.add(varName);
+        const expanded = resolveRawVarsOnly(rawMap.get(varName), 0);
+        const evaluated = evaluateSillyTavernMacros(expanded, evaluatedMap, ctx);
+        visiting.delete(varName);
+        evaluatedMap.set(varName, evaluated);
+        return evaluated;
+    }
+
+    for (const varName of rawMap.keys()) {
+        getEvaluated(varName);
+    }
+
+    return evaluatedMap;
+}
+
 function resolveTextString(text, resolvedMap, depth = 0) {
     if (!text || depth > 8) return text;
-    const macros = findBalancedMacros(text, 0, text.length);
-    if (macros.length === 0) return text;
+    const normalized = text.replace(/\r\n?/g, '\n');
+    const macros = findBalancedMacros(normalized, 0, normalized.length);
+    if (macros.length === 0) return normalized;
 
     let out = '';
     let cursor = 0;
 
     for (const m of macros) {
-        out += text.slice(cursor, m.start);
-        const seps = getTopLevelColonSeparators(text, m.innerStart, m.innerEnd, 2);
-        const macroName = seps.length >= 1 ? text.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
+        out += normalized.slice(cursor, m.start);
+        const seps = getTopLevelColonSeparators(normalized, m.innerStart, m.innerEnd, 2);
+        const macroName = seps.length >= 1 ? normalized.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
 
         if (macroName === 'setvar' || macroName === 'addvar') {
+            out += PVE_STRIP_TOKEN;
             cursor = m.end;
             continue;
         }
 
         let varName = null;
         if (macroName === 'getvar' && seps.length >= 1) {
-            varName = text.slice(seps[0] + 2, m.innerEnd).trim();
+            varName = normalized.slice(seps[0] + 2, m.innerEnd).trim();
         } else {
-            const inner = text.slice(m.innerStart, m.innerEnd);
+            const inner = normalized.slice(m.innerStart, m.innerEnd);
             const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
             if (legacy) varName = legacy[1].trim();
         }
@@ -551,68 +754,101 @@ function resolveTextString(text, resolvedMap, depth = 0) {
         if (varName !== null && resolvedMap.has(varName)) {
             out += resolveTextString(resolvedMap.get(varName), resolvedMap, depth + 1);
         } else {
-            out += text.slice(m.start, m.end);
+            const innerResolved = resolveTextString(normalized.slice(m.innerStart, m.innerEnd), resolvedMap, depth + 1);
+            out += `{{${innerResolved}}}`;
         }
         cursor = m.end;
     }
 
-    out += text.slice(cursor);
-    return out;
+    out += normalized.slice(cursor);
+    return stripStandaloneMacroLines(out);
 }
 
 function buildResolvedPreviewParts(rawText, groups) {
     if (!rawText) return { text: '', parts: [] };
-    const resolvedMap = buildResolvedMap(groups);
-    const macros = findBalancedMacros(rawText, 0, rawText.length);
-    const parts = [];
-    let plainText = '';
+    const ctx = getContext();
+    const rawMap = buildResolvedMap(groups);
+    const evaluatedMap = buildEvaluatedVarMap(rawMap, ctx);
+    const normalized = rawText.replace(/\r\n?/g, '\n');
+    const macros = findBalancedMacros(normalized, 0, normalized.length);
+
+    const markers = [];
+    let prepared = '';
     let cursor = 0;
 
     for (const m of macros) {
-        if (m.start > cursor) {
-            const chunk = rawText.slice(cursor, m.start);
-            parts.push({ type: 'text', value: chunk });
-            plainText += chunk;
-        }
+        prepared += normalized.slice(cursor, m.start);
 
-        const seps = getTopLevelColonSeparators(rawText, m.innerStart, m.innerEnd, 2);
-        const macroName = seps.length >= 1 ? rawText.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
+        const seps = getTopLevelColonSeparators(normalized, m.innerStart, m.innerEnd, 2);
+        const macroName = seps.length >= 1 ? normalized.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
 
         if (macroName === 'setvar' || macroName === 'addvar') {
+            prepared += PVE_STRIP_TOKEN;
             cursor = m.end;
             continue;
         }
 
         let varName = null;
         if (macroName === 'getvar' && seps.length >= 1) {
-            varName = rawText.slice(seps[0] + 2, m.innerEnd).trim();
+            varName = normalized.slice(seps[0] + 2, m.innerEnd).trim();
         } else {
-            const inner = rawText.slice(m.innerStart, m.innerEnd);
+            const inner = normalized.slice(m.innerStart, m.innerEnd);
             const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
             if (legacy) varName = legacy[1].trim();
         }
 
         if (varName !== null) {
-            if (resolvedMap.has(varName)) {
-                const resolvedVal = resolveTextString(resolvedMap.get(varName), resolvedMap, 1);
-                parts.push({ type: 'resolved', varName, value: resolvedVal });
-                plainText += resolvedVal;
+            const idx = markers.length;
+            if (evaluatedMap.has(varName)) {
+                const resolvedVal = evaluatedMap.get(varName);
+                markers.push({ type: 'resolved', varName, rawTag: normalized.slice(m.start, m.end) });
+                prepared += `${PVE_MARK_START}${idx}${PVE_MARK_MID}${resolvedVal}${PVE_MARK_END}`;
             } else {
-                const rawTag = rawText.slice(m.start, m.end);
-                parts.push({ type: 'unresolved', varName, value: rawTag });
-                plainText += rawTag;
+                const rawTag = normalized.slice(m.start, m.end);
+                markers.push({ type: 'unresolved', varName, rawTag });
+                prepared += `${PVE_MARK_START}${idx}${PVE_MARK_MID}${PVE_MARK_END}`;
             }
         } else {
-            const rawTag = rawText.slice(m.start, m.end);
-            parts.push({ type: 'text', value: rawTag });
-            plainText += rawTag;
+            const innerResolved = resolveTextString(normalized.slice(m.innerStart, m.innerEnd), evaluatedMap, 1);
+            prepared += `{{${innerResolved}}}`;
         }
 
         cursor = m.end;
     }
 
-    if (cursor < rawText.length) {
-        const tail = rawText.slice(cursor);
+    prepared += normalized.slice(cursor);
+    prepared = stripStandaloneMacroLines(prepared);
+
+    const evaluatedText = evaluateSillyTavernMacros(prepared, evaluatedMap, ctx);
+
+    const parts = [];
+    let plainText = '';
+    const markerRegex = /\uE000PVE_M:(\d+)\uE001([\s\S]*?)\uE000PVE_E\uE001/g;
+    let lastIdx = 0;
+    let match;
+
+    while ((match = markerRegex.exec(evaluatedText)) !== null) {
+        if (match.index > lastIdx) {
+            const textChunk = evaluatedText.slice(lastIdx, match.index);
+            parts.push({ type: 'text', value: textChunk });
+            plainText += textChunk;
+        }
+
+        const markerIdx = Number.parseInt(match[1], 10);
+        const info = markers[markerIdx];
+        if (info?.type === 'resolved') {
+            parts.push({ type: 'resolved', varName: info.varName, value: match[2] });
+            plainText += match[2];
+        } else if (info?.type === 'unresolved') {
+            parts.push({ type: 'unresolved', varName: info.varName, value: info.rawTag });
+            plainText += info.rawTag;
+        }
+
+        lastIdx = markerRegex.lastIndex;
+    }
+
+    if (lastIdx < evaluatedText.length) {
+        const tail = evaluatedText.slice(lastIdx);
         parts.push({ type: 'text', value: tail });
         plainText += tail;
     }
@@ -982,11 +1218,18 @@ function renderPreviewOverlay(groups, forceRebuild = false) {
         const frag = document.createDocumentFragment();
         for (const part of parts) {
             if (part.type === 'resolved') {
-                const span = document.createElement('span');
-                span.className = 'st-pve-rendered-var';
-                span.title = `Resolved from {{getvar::${part.varName}}}`;
-                span.textContent = part.value;
-                frag.appendChild(span);
+                const leadingMatch = part.value.match(/^(\n+)([\s\S]*)$/);
+                if (leadingMatch) {
+                    frag.appendChild(document.createTextNode(leadingMatch[1]));
+                }
+                const bodyText = leadingMatch ? leadingMatch[2] : part.value;
+                if (bodyText) {
+                    const span = document.createElement('span');
+                    span.className = 'st-pve-rendered-var';
+                    span.title = `Resolved from {{getvar::${part.varName}}}`;
+                    span.textContent = bodyText;
+                    frag.appendChild(span);
+                }
             } else if (part.type === 'unresolved') {
                 const span = document.createElement('span');
                 span.className = 'st-pve-unresolved-var';
