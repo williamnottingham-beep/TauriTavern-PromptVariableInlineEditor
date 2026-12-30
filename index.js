@@ -8,7 +8,10 @@ const UI_IDS = {
     applyBtn: 'st_pve_apply_btn',
     closeBtn: 'st_pve_close_btn',
     status: 'st_pve_status',
+    tabVars: 'st_pve_tab_vars',
+    tabPreview: 'st_pve_tab_preview',
     settingsBlock: 'st_pve_ext_settings',
+    forceToggle: 'st_pve_force_show',
 };
 
 const EXCLUDED_TEXTAREA_IDS = new Set([
@@ -24,11 +27,16 @@ const EXCLUDED_TEXTAREA_IDS = new Set([
 ]);
 
 let promptManagerRef = null;
-let activeTextarea = null;
+let activeEditorEl = null;
 let activeContainer = null;
 let currentPromptId = null;
 let currentBindings = [];
+let currentGroups = [];
+let currentVarNames = [];
+let activeTab = 'vars'; // 'vars' | 'preview'
 let scanTimer = null;
+
+console.log('[PromptVarEditor] Script parsed');
 
 function getContext() {
     return typeof SillyTavern !== 'undefined' && SillyTavern.getContext
@@ -38,9 +46,9 @@ function getContext() {
 
 function getSettings() {
     const ctx = getContext();
-    if (!ctx) return { expanded: false };
+    if (!ctx) return { expanded: false, forceShow: false };
     if (!ctx.extensionSettings[EXTENSION_KEY]) {
-        ctx.extensionSettings[EXTENSION_KEY] = { expanded: false };
+        ctx.extensionSettings[EXTENSION_KEY] = { expanded: false, forceShow: false };
     }
     return ctx.extensionSettings[EXTENSION_KEY];
 }
@@ -65,17 +73,46 @@ async function getPromptManager() {
     return null;
 }
 
-function isElementVisible(el) {
+function querySelectorAllDeep(selector, root = document) {
+    const results = [];
+    try {
+        results.push(...root.querySelectorAll(selector));
+    } catch {
+        // Ignore invalid root
+    }
+    const all = root.querySelectorAll('*');
+    for (const el of all) {
+        if (el.shadowRoot) {
+            results.push(...querySelectorAllDeep(selector, el.shadowRoot));
+        }
+    }
+    return results;
+}
+
+function isElementRendered(el) {
     if (!el || !el.isConnected) return false;
     const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+    if (style.display === 'none' || style.visibility === 'hidden') {
         return false;
     }
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    return rect.width >= 150 && rect.height >= 60;
+}
+
+function getEditorValue(el) {
+    if (!el) return '';
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+        return el.value || '';
+    }
+    return el.innerText || el.textContent || '';
 }
 
 function setNativeTextareaValue(textarea, value) {
+    if (!(textarea instanceof HTMLTextAreaElement)) {
+        textarea.textContent = value;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+    }
     const protoSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     if (protoSetter) {
         protoSetter.call(textarea, value);
@@ -236,34 +273,33 @@ function findVisiblePromptEditor() {
     const promptNames = new Set(prompts.map(p => (p?.name || '').trim()).filter(Boolean));
     const promptContents = new Set(prompts.map(p => p?.content).filter(Boolean));
 
-    // 1. Vanilla visible textarea shortcut
     const vanilla = document.getElementById('completion_prompt_manager_popup_entry_form_prompt');
-    if (vanilla && isElementVisible(vanilla)) {
+    if (vanilla && isElementRendered(vanilla)) {
         const container = vanilla.closest('#completion_prompt_manager_popup, form') || vanilla.parentElement;
-        return { textarea: vanilla, container };
+        return { editorEl: vanilla, container };
     }
 
-    // 2. Scan visible textareas across custom UIs (React/Tauri/Astra/etc.)
-    const candidates = Array.from(document.querySelectorAll('textarea'));
+    const candidates = [
+        ...querySelectorAllDeep('textarea'),
+        ...querySelectorAllDeep('[contenteditable="true"]'),
+    ];
+
     let best = null;
 
-    for (const ta of candidates) {
-        if (EXCLUDED_TEXTAREA_IDS.has(ta.id)) continue;
-        if (ta.closest(`#${UI_IDS.panel}`)) continue;
-        if (!isElementVisible(ta)) continue;
-
-        const rect = ta.getBoundingClientRect();
-        if (rect.width < 180 || rect.height < 75) continue;
+    for (const el of candidates) {
+        if (EXCLUDED_TEXTAREA_IDS.has(el.id)) continue;
+        if (el.closest(`#${UI_IDS.panel}`)) continue;
+        if (!isElementRendered(el)) continue;
 
         let score = 0;
-        const val = ta.value || '';
+        const val = getEditorValue(el);
 
         if (promptContents.has(val)) score += 45;
         if (/\{\{\s*(?:getvar|setvar|addvar)\s*::/i.test(val)) score += 40;
+        if (el instanceof HTMLTextAreaElement) score += 5;
 
-        // Walk up a few ancestors to look for Prompt Editor context (Name/Role/Position/Triggers/Fields (JSON))
-        let container = ta.parentElement;
-        let matchedContainer = ta.parentElement;
+        let container = el.parentElement;
+        let matchedContainer = el.parentElement;
         for (let step = 0; step < 7 && container && container !== document.body; step++) {
             const text = container.textContent || '';
             const hasRole = /\bRole\b/.test(text);
@@ -278,9 +314,9 @@ function findVisiblePromptEditor() {
                 break;
             }
 
-            const inputs = container.querySelectorAll('input[type="text"], input:not([type])');
+            const inputs = container.querySelectorAll('input');
             for (const inp of inputs) {
-                if (isElementVisible(inp) && promptNames.has((inp.value || '').trim())) {
+                if (promptNames.has((inp.value || '').trim())) {
                     score += 35;
                     matchedContainer = container;
                     break;
@@ -291,43 +327,41 @@ function findVisiblePromptEditor() {
         }
 
         if (score >= 40 && (!best || score > best.score)) {
-            best = { textarea: ta, container: matchedContainer, score };
+            best = { editorEl: el, container: matchedContainer, score };
         }
     }
 
-    return best ? { textarea: best.textarea, container: best.container } : null;
+    return best ? { editorEl: best.editorEl, container: best.container } : null;
 }
 
-function findPromptIdForEditor(textarea, container) {
+function findPromptIdForEditor(editorEl, container) {
     const ctx = getContext();
     const prompts = ctx?.chatCompletionSettings?.prompts || [];
     if (!prompts.length) return null;
 
-    if (textarea?.id === 'completion_prompt_manager_popup_entry_form_prompt') {
+    if (editorEl?.id === 'completion_prompt_manager_popup_entry_form_prompt') {
         const saveBtn = document.getElementById('completion_prompt_manager_popup_entry_form_save');
         if (saveBtn?.dataset?.pmPrompt) return saveBtn.dataset.pmPrompt;
     }
 
-    // Walk up up to 8 ancestors looking for a visible <input> matching a prompt name
-    let scope = container || textarea?.parentElement;
+    const val = getEditorValue(editorEl);
+    let scope = container || editorEl?.parentElement;
     for (let i = 0; i < 6 && scope && scope !== document.body; i++) {
-        const inputs = scope.querySelectorAll('input[type="text"], input:not([type])');
+        const inputs = scope.querySelectorAll('input');
         for (const inp of inputs) {
-            if (!isElementVisible(inp)) continue;
             const nameVal = (inp.value || '').trim();
             if (!nameVal) continue;
             const matches = prompts.filter(p => (p?.name || '').trim() === nameVal);
             if (matches.length === 1) return matches[0].identifier;
             if (matches.length > 1) {
-                const exact = matches.find(p => p.content === textarea.value);
+                const exact = matches.find(p => p.content === val);
                 return (exact || matches[0]).identifier;
             }
         }
         scope = scope.parentElement;
     }
 
-    // Fallback: match exact prompt content
-    const contentMatch = prompts.find(p => p?.content && p.content === textarea.value);
+    const contentMatch = prompts.find(p => p?.content && p.content === val);
     return contentMatch ? contentMatch.identifier : null;
 }
 
@@ -450,6 +484,67 @@ async function resolveBindings(promptId, currentText) {
     };
 }
 
+function buildResolvedPreviewText(rawText, groups) {
+    if (!rawText) return '';
+    const resolvedMap = new Map();
+
+    for (const group of groups) {
+        let acc = undefined;
+        for (const def of group.definitions) {
+            if (!def.sourceEnabled) continue;
+            const val = def.editedValue ?? '';
+            if (def.macroType === 'setvar') {
+                acc = val;
+            } else if (def.macroType === 'addvar') {
+                if (acc === undefined) {
+                    acc = val;
+                } else if (acc.trim() !== '' && val.trim() !== '' && !Number.isNaN(Number(acc)) && !Number.isNaN(Number(val))) {
+                    acc = String(Number(acc) + Number(val));
+                } else {
+                    acc = `${acc}${val}`;
+                }
+            }
+        }
+        if (acc !== undefined) {
+            resolvedMap.set(group.varName, acc);
+        }
+    }
+
+    function substitute(text) {
+        const macros = findBalancedMacros(text, 0, text.length);
+        if (macros.length === 0) return text;
+        let out = '';
+        let cursor = 0;
+
+        for (const m of macros) {
+            out += text.slice(cursor, m.start);
+            const seps = getTopLevelColonSeparators(text, m.innerStart, m.innerEnd, 1);
+            let varName = null;
+            if (seps.length >= 1) {
+                const name = text.slice(m.innerStart, seps[0]).trim().toLowerCase();
+                if (name === 'getvar') {
+                    varName = text.slice(seps[0] + 2, m.innerEnd).trim();
+                }
+            } else {
+                const inner = text.slice(m.innerStart, m.innerEnd);
+                const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
+                if (legacy) varName = legacy[1].trim();
+            }
+
+            if (varName !== null && resolvedMap.has(varName)) {
+                out += resolvedMap.get(varName);
+            } else {
+                out += text.slice(m.start, m.end);
+            }
+            cursor = m.end;
+        }
+        out += text.slice(cursor);
+        return out;
+    }
+
+    return substitute(rawText);
+}
+
 /* ---------------- Persistence ---------------- */
 
 function getDirtyBindings() {
@@ -501,8 +596,8 @@ async function commitDirtyBindings({ saveSettings = true, renderList = true } = 
 
     if (bySource.has('__current__')) {
         const edits = bySource.get('__current__');
-        if (activeTextarea && activeTextarea.isConnected) {
-            setNativeTextareaValue(activeTextarea, applyEditsToText(activeTextarea.value, edits));
+        if (activeEditorEl && activeEditorEl.isConnected) {
+            setNativeTextareaValue(activeEditorEl, applyEditsToText(getEditorValue(activeEditorEl), edits));
             appliedCount += edits.length;
         }
         bySource.delete('__current__');
@@ -578,10 +673,32 @@ function ensureFloatingUi() {
     const toolbar = document.createElement('div');
     toolbar.className = 'st-pve-toolbar';
 
-    const toolbarTitle = document.createElement('span');
-    toolbarTitle.className = 'st-pve-toolbar-title';
-    toolbarTitle.textContent = 'Upstream Variable Definitions';
-    toolbar.appendChild(toolbarTitle);
+    const tabs = document.createElement('div');
+    tabs.className = 'st-pve-tabs';
+
+    const tabVars = document.createElement('button');
+    tabVars.type = 'button';
+    tabVars.id = UI_IDS.tabVars;
+    tabVars.className = 'menu_button st-pve-tab-btn st-pve-tab-active';
+    tabVars.textContent = 'Edit Variables';
+    tabVars.addEventListener('click', () => {
+        activeTab = 'vars';
+        renderPanel(currentGroups, currentVarNames);
+    });
+
+    const tabPreview = document.createElement('button');
+    tabPreview.type = 'button';
+    tabPreview.id = UI_IDS.tabPreview;
+    tabPreview.className = 'menu_button st-pve-tab-btn';
+    tabPreview.textContent = 'Resolved Preview';
+    tabPreview.addEventListener('click', () => {
+        activeTab = 'preview';
+        renderPanel(currentGroups, currentVarNames);
+    });
+
+    tabs.appendChild(tabVars);
+    tabs.appendChild(tabPreview);
+    toolbar.appendChild(tabs);
 
     const toolbarActions = document.createElement('div');
     toolbarActions.className = 'st-pve-toolbar-actions';
@@ -644,16 +761,20 @@ function renderPanel(groups, varNames) {
     const toggleBtn = document.getElementById(UI_IDS.toggleBtn);
     const panel = document.getElementById(UI_IDS.panel);
     const body = document.getElementById(UI_IDS.body);
+    const tabVars = document.getElementById(UI_IDS.tabVars);
+    const tabPreview = document.getElementById(UI_IDS.tabPreview);
     if (!toggleBtn || !panel || !body) return;
 
-    if (!activeTextarea) {
+    const settings = getSettings();
+    const shouldShow = Boolean(activeEditorEl) || Boolean(settings.forceShow);
+
+    if (!shouldShow) {
         toggleBtn.style.display = 'none';
         panel.style.display = 'none';
         return;
     }
 
     const totalDefs = groups.reduce((acc, g) => acc + g.definitions.length, 0);
-    const settings = getSettings();
 
     toggleBtn.style.display = 'inline-flex';
     toggleBtn.classList.toggle('st-pve-active', Boolean(settings.expanded));
@@ -668,7 +789,57 @@ function renderPanel(groups, varNames) {
     panel.style.display = settings.expanded ? 'flex' : 'none';
     if (!settings.expanded) return;
 
+    tabVars?.classList.toggle('st-pve-tab-active', activeTab === 'vars');
+    tabPreview?.classList.toggle('st-pve-tab-active', activeTab === 'preview');
+
     body.innerHTML = '';
+
+    if (activeTab === 'preview') {
+        const previewWrap = document.createElement('div');
+        previewWrap.className = 'st-pve-preview-wrap';
+
+        const previewActions = document.createElement('div');
+        previewActions.className = 'st-pve-preview-actions';
+
+        const note = document.createElement('span');
+        note.className = 'st-pve-preview-note';
+        note.textContent = 'Substitutes {{getvar::...}} using enabled upstream definitions (including unsaved edits):';
+        previewActions.appendChild(note);
+
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'menu_button st-pve-copy-btn';
+        copyBtn.innerHTML = '<i class="fa-solid fa-copy"></i> Copy';
+        const resolved = buildResolvedPreviewText(getEditorValue(activeEditorEl), groups);
+        copyBtn.addEventListener('click', async () => {
+            try {
+                await navigator.clipboard.writeText(resolved);
+                if (typeof toastr !== 'undefined') toastr.success('Copied resolved preview.');
+            } catch {
+                // Ignore clipboard denial
+            }
+        });
+        previewActions.appendChild(copyBtn);
+        previewWrap.appendChild(previewActions);
+
+        const pre = document.createElement('pre');
+        pre.className = 'st-pve-preview-box';
+        pre.textContent = resolved || '(No active prompt detected)';
+        previewWrap.appendChild(pre);
+
+        body.appendChild(previewWrap);
+        updateDirtyUi();
+        return;
+    }
+
+    if (!activeEditorEl) {
+        const empty = document.createElement('div');
+        empty.className = 'st-pve-empty';
+        empty.textContent = 'Open a prompt editor to inspect and edit its {{getvar::...}} variables.';
+        body.appendChild(empty);
+        updateDirtyUi();
+        return;
+    }
 
     if (varNames.length === 0) {
         const empty = document.createElement('div');
@@ -788,21 +959,24 @@ function renderPanel(groups, varNames) {
 }
 
 async function refreshPanel({ preserveUnsaved = true } = {}) {
+    injectExtensionSettingsStatus();
     const detected = findVisiblePromptEditor();
 
     if (!detected) {
-        activeTextarea = null;
+        activeEditorEl = null;
         activeContainer = null;
         currentPromptId = null;
         currentBindings = [];
+        currentGroups = [];
+        currentVarNames = [];
         renderPanel([], []);
         return;
     }
 
-    activeTextarea = detected.textarea;
+    activeEditorEl = detected.editorEl;
     activeContainer = detected.container;
 
-    const promptId = findPromptIdForEditor(activeTextarea, activeContainer);
+    const promptId = findPromptIdForEditor(activeEditorEl, activeContainer);
     const prevEdits = new Map();
 
     if (preserveUnsaved && promptId === currentPromptId) {
@@ -814,9 +988,12 @@ async function refreshPanel({ preserveUnsaved = true } = {}) {
     }
 
     currentPromptId = promptId;
-    const { varNames, groups } = await resolveBindings(promptId, activeTextarea.value);
+    const { varNames, groups } = await resolveBindings(promptId, getEditorValue(activeEditorEl));
 
+    currentVarNames = varNames;
+    currentGroups = groups;
     currentBindings = [];
+
     for (const g of groups) {
         for (const def of g.definitions) {
             if (prevEdits.has(def.id)) {
@@ -841,6 +1018,7 @@ function injectExtensionSettingsStatus() {
     const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (!container) return;
 
+    const settings = getSettings();
     const block = document.createElement('div');
     block.id = UI_IDS.settingsBlock;
     block.className = 'inline-drawer';
@@ -850,27 +1028,34 @@ function injectExtensionSettingsStatus() {
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
-            <small>Active. When editing a prompt containing <code>{{getvar::...}}</code>, use the <b>Upstream Vars</b> button at the bottom of the screen to edit upstream <code>setvar</code> / <code>addvar</code> definitions.</small>
+            <label class="checkbox_label">
+                <input type="checkbox" id="${UI_IDS.forceToggle}" ${settings.forceShow ? 'checked' : ''} />
+                <span>Always show "Upstream Vars" button (debug / custom UI fallback)</span>
+            </label>
         </div>
     `;
     container.appendChild(block);
+
+    document.getElementById(UI_IDS.forceToggle)?.addEventListener('change', (ev) => {
+        getSettings().forceShow = Boolean(ev.target.checked);
+        saveExtensionSettings();
+        refreshPanel({ preserveUnsaved: true });
+    });
 }
 
 function installGlobalHooks() {
     ensureFloatingUi();
     injectExtensionSettingsStatus();
 
-    // Update live when typing into the active prompt textarea
     document.addEventListener('input', (ev) => {
         const target = ev.target;
-        if (target instanceof HTMLTextAreaElement && !target.closest(`#${UI_IDS.panel}`)) {
-            if (target === activeTextarea || !activeTextarea) {
+        if (target instanceof Element && !target.closest(`#${UI_IDS.panel}`)) {
+            if (target === activeEditorEl || !activeEditorEl) {
                 scheduleScan(true, 160);
             }
         }
     }, true);
 
-    // Commit upstream edits when clicking Save (vanilla or custom UI save button)
     document.addEventListener('click', (ev) => {
         const btn = ev.target instanceof Element ? ev.target.closest('button, a') : null;
         if (!btn || btn.closest(`#${UI_IDS.panel}`) || btn.id === UI_IDS.toggleBtn) {
@@ -881,7 +1066,7 @@ function installGlobalHooks() {
         const isVanillaSave = btn.id === 'completion_prompt_manager_popup_entry_form_save';
         const label = `${btn.getAttribute('title') || ''} ${btn.getAttribute('aria-label') || ''} ${btn.textContent || ''}`.toLowerCase();
         const hasSaveIcon = Boolean(btn.querySelector('.fa-save, .fa-floppy-disk, .lucide-save, [data-lucide="save"]'));
-        const looksLikeSave = isVanillaSave || (activeTextarea && (hasSaveIcon || /\bsave\b/.test(label)));
+        const looksLikeSave = isVanillaSave || (activeEditorEl && (hasSaveIcon || /\bsave\b/.test(label)));
 
         if (looksLikeSave && getDirtyBindings().length > 0) {
             commitDirtyBindings({ saveSettings: !isVanillaSave, renderList: !isVanillaSave });
@@ -891,23 +1076,25 @@ function installGlobalHooks() {
         scheduleScan(true, 220);
     }, true);
 
-    // Detect SPA / React / modal transitions
     const domObserver = new MutationObserver((mutations) => {
         for (const m of mutations) {
             if (m.target instanceof Element && (m.target.id === UI_IDS.panel || m.target.closest(`#${UI_IDS.panel}`))) {
                 continue;
             }
-            scheduleScan(true, 180);
+            scheduleScan(true, 220);
             break;
         }
     });
-    domObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['style', 'class', 'hidden'],
-    });
+    domObserver.observe(document.body, { childList: true, subtree: true });
 
+    // Light fallback poll in case a UI swaps visibility purely via CSS classes
+    setInterval(() => {
+        if (!document.hidden) {
+            refreshPanel({ preserveUnsaved: true });
+        }
+    }, 1000);
+
+    console.log('[PromptVarEditor] Loaded');
     scheduleScan(false, 250);
 }
 
