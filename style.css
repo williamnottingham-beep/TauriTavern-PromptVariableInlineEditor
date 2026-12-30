@@ -37,7 +37,7 @@
     transform: translateX(-50%);
     z-index: 2147483000;
     width: min(760px, calc(100vw - 24px));
-    max-height: 58vh;
+    max-height: 60vh;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -62,10 +62,22 @@
     border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
 }
 
-.st-pve-toolbar-title {
-    font-size: 13px;
-    font-weight: 600;
-    opacity: 0.95;
+.st-pve-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.st-pve-tab-btn {
+    font-size: 12px;
+    padding: 4px 10px;
+    opacity: 0.72;
+    width: fit-content;
+}
+
+.st-pve-tab-btn.st-pve-tab-active {
+    opacity: 1;
+    border-color: var(--SmartThemeQuoteColor, #4a9eff);
 }
 
 .st-pve-toolbar-actions {
@@ -80,7 +92,8 @@
 }
 
 .st-pve-apply-btn,
-.st-pve-close-btn {
+.st-pve-close-btn,
+.st-pve-copy-btn {
     font-size: 12px;
     padding: 4px 9px;
     display: inline-flex;
@@ -224,4 +237,37 @@
     font-family: monospace;
     font-size: 12.5px;
     line-height: 1.4;
+}
+
+.st-pve-preview-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.st-pve-preview-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.st-pve-preview-note {
+    font-size: 12px;
+    opacity: 0.78;
+}
+
+.st-pve-preview-box {
+    margin: 0;
+    padding: 10px;
+    border-radius: 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    background: rgba(0, 0, 0, 0.28);
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: monospace;
+    font-size: 12.5px;
+    line-height: 1.45;
+    user-select: text;
 }
