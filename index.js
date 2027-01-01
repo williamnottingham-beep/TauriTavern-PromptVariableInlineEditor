@@ -2236,7 +2236,6 @@ function ensureFloatingUi() {
     tabs.className = 'st-pve-tabs';
 
     const tabVars = document.createElement('button');
-    const tabVars = document.createElement('button');
     tabVars.type = 'button';
     tabVars.id = UI_IDS.tabVars;
     tabVars.className = 'menu_button st-pve-tab-btn st-pve-tab-active';
