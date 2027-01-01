@@ -12,6 +12,7 @@ const UI_IDS = {
     status: 'st_pve_status',
     tabVars: 'st_pve_tab_vars',
     tabPreview: 'st_pve_tab_preview',
+    expandBtn: 'st_pve_expand_btn',
     previewOverlay: 'st_pve_preview_overlay',
     previewContent: 'st_pve_preview_content',
     previewCopyBtn: 'st_pve_preview_copy_btn',
@@ -41,6 +42,7 @@ let currentGroups = [];
 let currentVarNames = [];
 let activeTab = 'vars'; // 'vars' | 'preview'
 let isPreviewOpen = false;
+let focusedBindingId = null;
 let scanTimer = null;
 let lastRenderSignature = '';
 let lastPreviewSignature = '';
@@ -57,9 +59,9 @@ function getContext() {
 
 function getSettings() {
     const ctx = getContext();
-    if (!ctx) return { expanded: false, forceShow: false };
+    if (!ctx) return { expanded: false, maximized: false, forceShow: false };
     if (!ctx.extensionSettings[EXTENSION_KEY]) {
-        ctx.extensionSettings[EXTENSION_KEY] = { expanded: false, forceShow: false };
+        ctx.extensionSettings[EXTENSION_KEY] = { expanded: false, maximized: false, forceShow: false };
     }
     return ctx.extensionSettings[EXTENSION_KEY];
 }
@@ -289,6 +291,14 @@ function extractGetVarNames(text) {
     const seen = new Set();
     const ordered = [];
 
+    function addVarName(name) {
+        const clean = (name || '').trim();
+        if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            ordered.push(clean);
+        }
+    }
+
     function walk(start, end) {
         const macros = findBalancedMacros(text, start, end);
         for (const m of macros) {
@@ -298,10 +308,11 @@ function extractGetVarNames(text) {
             if (seps.length >= 1) {
                 const macroName = text.slice(m.innerStart, seps[0]).trim().toLowerCase();
                 if (macroName === 'getvar') {
-                    const varName = text.slice(seps[0] + 2, m.innerEnd).trim();
-                    if (varName && !seen.has(varName)) {
-                        seen.add(varName);
-                        ordered.push(varName);
+                    const rawArg = text.slice(seps[0] + 2, m.innerEnd).trim();
+                    if (rawArg.includes('{{')) {
+                        walk(seps[0] + 2, m.innerEnd);
+                    } else {
+                        addVarName(rawArg);
                     }
                     matched = true;
                 }
@@ -309,12 +320,19 @@ function extractGetVarNames(text) {
                 const inner = text.slice(m.innerStart, m.innerEnd);
                 const legacyMatch = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
                 if (legacyMatch) {
-                    const varName = legacyMatch[1].trim();
-                    if (varName && !seen.has(varName)) {
-                        seen.add(varName);
-                        ordered.push(varName);
+                    const rawArg = legacyMatch[1].trim();
+                    if (rawArg.includes('{{')) {
+                        walk(m.innerStart, m.innerEnd);
+                    } else {
+                        addVarName(rawArg);
                     }
                     matched = true;
+                } else {
+                    const shortMatch = inner.trim().match(/^\.([A-Za-z0-9_-]+)$/);
+                    if (shortMatch) {
+                        addVarName(shortMatch[1]);
+                        matched = true;
+                    }
                 }
             }
 
@@ -505,24 +523,52 @@ async function getOrderedPrompts() {
 }
 
 async function resolveBindings(promptId, currentText) {
-    const varNames = extractGetVarNames(currentText);
-    if (varNames.length === 0) {
+    const rootVars = extractGetVarNames(currentText);
+    if (rootVars.length === 0) {
         return { varNames: [], groups: [] };
     }
 
-    const targetVarSet = new Set(varNames);
     const orderedPrompts = await getOrderedPrompts();
     const currentIndex = promptId ? orderedPrompts.findIndex(item => item.identifier === promptId) : -1;
     const upstreamPrompts = currentIndex >= 0 ? orderedPrompts.slice(0, currentIndex) : orderedPrompts;
 
-    const defsByVar = new Map(varNames.map(name => [name, []]));
+    const rootSet = new Set(rootVars);
+    const discoveredSet = new Set(rootVars);
+    const orderedVars = [...rootVars];
+    const defsByVar = new Map(rootVars.map(name => [name, []]));
+    const parentVarsByChild = new Map();
 
-    for (const item of upstreamPrompts) {
-        const content = item.prompt?.content;
-        if (!content) continue;
-        const assignments = extractVarAssignments(content, targetVarSet);
-        assignments.forEach((a, idx) => {
-            defsByVar.get(a.varName)?.push({
+    let pendingVars = new Set(rootVars);
+
+    while (pendingVars.size > 0) {
+        const nextPending = new Set();
+
+        const collectAssignments = (content, makeDef) => {
+            if (!content) return;
+            const assignments = extractVarAssignments(content, pendingVars);
+            assignments.forEach((a, idx) => {
+                defsByVar.get(a.varName)?.push(makeDef(a, idx));
+
+                const nestedVars = extractGetVarNames(a.value);
+                for (const nested of nestedVars) {
+                    if (nested !== a.varName) {
+                        if (!parentVarsByChild.has(nested)) {
+                            parentVarsByChild.set(nested, new Set());
+                        }
+                        parentVarsByChild.get(nested).add(a.varName);
+                    }
+                    if (!discoveredSet.has(nested)) {
+                        discoveredSet.add(nested);
+                        orderedVars.push(nested);
+                        defsByVar.set(nested, []);
+                        nextPending.add(nested);
+                    }
+                }
+            });
+        };
+
+        for (const item of upstreamPrompts) {
+            collectAssignments(item.prompt?.content, (a, idx) => ({
                 id: `${item.identifier}::${idx}::${a.valueStart}`,
                 varName: a.varName,
                 macroType: a.macroType,
@@ -534,14 +580,11 @@ async function resolveBindings(promptId, currentText) {
                 valueEnd: a.valueEnd,
                 originalValue: a.value,
                 editedValue: a.value,
-            });
-        });
-    }
+            }));
+        }
 
-    if (currentText) {
-        const localAssignments = extractVarAssignments(currentText, targetVarSet);
-        localAssignments.forEach((a, idx) => {
-            defsByVar.get(a.varName)?.push({
+        if (currentText) {
+            collectAssignments(currentText, (a, idx) => ({
                 id: `__current__::${idx}::${a.valueStart}`,
                 varName: a.varName,
                 macroType: a.macroType,
@@ -553,8 +596,10 @@ async function resolveBindings(promptId, currentText) {
                 valueEnd: a.valueEnd,
                 originalValue: a.value,
                 editedValue: a.value,
-            });
-        });
+            }));
+        }
+
+        pendingVars = nextPending;
     }
 
     for (const list of defsByVar.values()) {
@@ -573,12 +618,54 @@ async function resolveBindings(promptId, currentText) {
     }
 
     return {
-        varNames,
-        groups: varNames.map(varName => ({
+        varNames: orderedVars,
+        groups: orderedVars.map(varName => ({
             varName,
+            isNested: !rootSet.has(varName),
+            referencedBy: Array.from(parentVarsByChild.get(varName) || []),
             definitions: defsByVar.get(varName) || [],
         })),
     };
+}
+
+function replaceSelfVarRefs(text, varName, prevValue) {
+    if (!text || prevValue === undefined || !text.includes('{{')) return text;
+    const macros = findBalancedMacros(text, 0, text.length);
+    if (macros.length === 0) return text;
+
+    let out = '';
+    let cursor = 0;
+
+    for (const m of macros) {
+        out += text.slice(cursor, m.start);
+        const seps = getTopLevelColonSeparators(text, m.innerStart, m.innerEnd, 1);
+        let refName = null;
+
+        if (seps.length >= 1) {
+            if (text.slice(m.innerStart, seps[0]).trim().toLowerCase() === 'getvar') {
+                refName = text.slice(seps[0] + 2, m.innerEnd).trim();
+            }
+        } else {
+            const inner = text.slice(m.innerStart, m.innerEnd);
+            const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
+            if (legacy) {
+                refName = legacy[1].trim();
+            } else {
+                const shortMatch = inner.trim().match(/^\.([A-Za-z0-9_-]+)$/);
+                if (shortMatch) refName = shortMatch[1];
+            }
+        }
+
+        if (refName === varName) {
+            out += prevValue;
+        } else {
+            out += `{{${replaceSelfVarRefs(text.slice(m.innerStart, m.innerEnd), varName, prevValue)}}}`;
+        }
+        cursor = m.end;
+    }
+
+    out += text.slice(cursor);
+    return out;
 }
 
 function buildResolvedMap(groups) {
@@ -589,7 +676,7 @@ function buildResolvedMap(groups) {
             if (!def.sourceEnabled) continue;
             const val = def.editedValue ?? '';
             if (def.macroType === 'setvar') {
-                acc = val;
+                acc = replaceSelfVarRefs(val, group.varName, acc);
             } else if (def.macroType === 'addvar') {
                 if (acc === undefined) {
                     acc = val;
@@ -882,6 +969,28 @@ function evaluateSillyTavernMacros(text, evaluatedMap, ctx = getContext()) {
     return evaluateBuiltInMacrosFallback(normalized, evaluatedMap, ctx);
 }
 
+function extractGetVarMacroArg(text, m) {
+    const seps = getTopLevelColonSeparators(text, m.innerStart, m.innerEnd, 2);
+    const macroName = seps.length >= 1 ? text.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
+
+    if (macroName === 'setvar' || macroName === 'addvar') {
+        return { kind: 'assignment', varName: null };
+    }
+    if (macroName === 'getvar' && seps.length >= 1) {
+        return { kind: 'getvar', varName: text.slice(seps[0] + 2, m.innerEnd).trim() };
+    }
+    const inner = text.slice(m.innerStart, m.innerEnd);
+    const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
+    if (legacy) {
+        return { kind: 'getvar', varName: legacy[1].trim() };
+    }
+    const shortMatch = inner.trim().match(/^\.([A-Za-z0-9_-]+)$/);
+    if (shortMatch) {
+        return { kind: 'getvar', varName: shortMatch[1] };
+    }
+    return { kind: 'other', varName: null };
+}
+
 function buildEvaluatedVarMap(rawMap, ctx) {
     const evaluatedMap = new Map();
     const visiting = new Set();
@@ -897,22 +1006,17 @@ function buildEvaluatedVarMap(rawMap, ctx) {
 
         for (const m of macros) {
             out += normalized.slice(cursor, m.start);
-            const seps = getTopLevelColonSeparators(normalized, m.innerStart, m.innerEnd, 2);
-            const macroName = seps.length >= 1 ? normalized.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
+            const parsed = extractGetVarMacroArg(normalized, m);
 
-            if (macroName === 'setvar' || macroName === 'addvar') {
+            if (parsed.kind === 'assignment') {
                 out += PVE_STRIP_TOKEN;
                 cursor = m.end;
                 continue;
             }
 
-            let varName = null;
-            if (macroName === 'getvar' && seps.length >= 1) {
-                varName = normalized.slice(seps[0] + 2, m.innerEnd).trim();
-            } else {
-                const inner = normalized.slice(m.innerStart, m.innerEnd);
-                const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
-                if (legacy) varName = legacy[1].trim();
+            let varName = parsed.kind === 'getvar' ? parsed.varName : null;
+            if (varName !== null && varName.includes('{{')) {
+                varName = resolveRawVarsOnly(varName, depth + 1).trim();
             }
 
             if (varName !== null && rawMap.has(varName)) {
@@ -935,7 +1039,15 @@ function buildEvaluatedVarMap(rawMap, ctx) {
 
         visiting.add(varName);
         const expanded = markDroppableMacroLines(resolveRawVarsOnly(rawMap.get(varName), 0));
-        const evaluated = cleanupDroppedMacroLines(evaluateSillyTavernMacros(expanded, evaluatedMap, ctx));
+        let evaluated = cleanupDroppedMacroLines(evaluateSillyTavernMacros(expanded, evaluatedMap, ctx));
+        if (/\{\{\s*(?:getvar\b|\.)/i.test(evaluated)) {
+            const secondPass = resolveRawVarsOnly(evaluated, 1);
+            if (secondPass !== evaluated) {
+                evaluated = cleanupDroppedMacroLines(
+                    evaluateSillyTavernMacros(markDroppableMacroLines(secondPass), evaluatedMap, ctx),
+                );
+            }
+        }
         visiting.delete(varName);
         evaluatedMap.set(varName, evaluated);
         return evaluated;
@@ -959,22 +1071,17 @@ function resolveTextString(text, resolvedMap, depth = 0) {
 
     for (const m of macros) {
         out += normalized.slice(cursor, m.start);
-        const seps = getTopLevelColonSeparators(normalized, m.innerStart, m.innerEnd, 2);
-        const macroName = seps.length >= 1 ? normalized.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
+        const parsed = extractGetVarMacroArg(normalized, m);
 
-        if (macroName === 'setvar' || macroName === 'addvar') {
+        if (parsed.kind === 'assignment') {
             out += PVE_STRIP_TOKEN;
             cursor = m.end;
             continue;
         }
 
-        let varName = null;
-        if (macroName === 'getvar' && seps.length >= 1) {
-            varName = normalized.slice(seps[0] + 2, m.innerEnd).trim();
-        } else {
-            const inner = normalized.slice(m.innerStart, m.innerEnd);
-            const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
-            if (legacy) varName = legacy[1].trim();
+        let varName = parsed.kind === 'getvar' ? parsed.varName : null;
+        if (varName !== null && varName.includes('{{')) {
+            varName = resolveTextString(varName, resolvedMap, depth + 1).trim();
         }
 
         if (varName !== null && resolvedMap.has(varName)) {
@@ -1004,23 +1111,17 @@ function buildResolvedPreviewParts(rawText, groups) {
 
     for (const m of macros) {
         prepared += normalized.slice(cursor, m.start);
+        const parsed = extractGetVarMacroArg(normalized, m);
 
-        const seps = getTopLevelColonSeparators(normalized, m.innerStart, m.innerEnd, 2);
-        const macroName = seps.length >= 1 ? normalized.slice(m.innerStart, seps[0]).trim().toLowerCase() : '';
-
-        if (macroName === 'setvar' || macroName === 'addvar') {
+        if (parsed.kind === 'assignment') {
             prepared += PVE_STRIP_TOKEN;
             cursor = m.end;
             continue;
         }
 
-        let varName = null;
-        if (macroName === 'getvar' && seps.length >= 1) {
-            varName = normalized.slice(seps[0] + 2, m.innerEnd).trim();
-        } else {
-            const inner = normalized.slice(m.innerStart, m.innerEnd);
-            const legacy = inner.match(/^\s*getvar(?:\s*:\s*|\s+)(.+?)\s*$/is);
-            if (legacy) varName = legacy[1].trim();
+        let varName = parsed.kind === 'getvar' ? parsed.varName : null;
+        if (varName !== null && varName.includes('{{')) {
+            varName = resolveTextString(varName, evaluatedMap, 1).trim();
         }
 
         if (varName !== null) {
@@ -1395,6 +1496,20 @@ function ensureFloatingUi() {
     });
     toolbarActions.appendChild(applyBtn);
 
+    const expandBtn = document.createElement('button');
+    expandBtn.type = 'button';
+    expandBtn.id = UI_IDS.expandBtn;
+    expandBtn.className = 'menu_button st-pve-expand-btn';
+    expandBtn.title = 'Maximize editor size';
+    expandBtn.innerHTML = '<i class="fa-solid fa-expand"></i>';
+    expandBtn.addEventListener('click', () => {
+        const settings = getSettings();
+        settings.maximized = !settings.maximized;
+        saveExtensionSettings();
+        renderPanel(currentGroups, currentVarNames, true);
+    });
+    toolbarActions.appendChild(expandBtn);
+
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.id = UI_IDS.closeBtn;
@@ -1486,10 +1601,14 @@ function ensureFloatingUi() {
 }
 
 function autoResizeTextarea(el) {
+    if (el.closest('.st-pve-focus-card')) {
+        el.style.height = '';
+        return;
+    }
     const scrollParent = el.closest(`#${UI_IDS.body}`);
     const prevScrollTop = scrollParent ? scrollParent.scrollTop : 0;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(Math.max(el.scrollHeight + 2, 54), 240)}px`;
+    el.style.height = `${Math.min(Math.max(el.scrollHeight + 2, 110), 480)}px`;
     if (scrollParent) {
         scrollParent.scrollTop = prevScrollTop;
     }
@@ -1582,6 +1701,36 @@ function renderPanel(groups, varNames, forceRebuild = false) {
 
     const showPanel = Boolean(shouldShowBar && settings.expanded && !isPreviewOpen);
     panel.style.display = showPanel ? 'flex' : 'none';
+    panel.classList.toggle('st-pve-maximized', Boolean(settings.maximized));
+
+    const expandBtn = document.getElementById(UI_IDS.expandBtn);
+    if (expandBtn) {
+        expandBtn.innerHTML = settings.maximized
+            ? '<i class="fa-solid fa-compress"></i>'
+            : '<i class="fa-solid fa-expand"></i>';
+        expandBtn.title = settings.maximized ? 'Restore editor size' : 'Maximize editor size';
+    }
+
+    let focusedGroup = null;
+    let focusedDef = null;
+    if (focusedBindingId) {
+        for (const g of groups) {
+            const match = g.definitions.find(d => d.id === focusedBindingId);
+            if (match) {
+                focusedGroup = g;
+                focusedDef = match;
+                break;
+            }
+        }
+        if (!focusedDef) {
+            focusedBindingId = null;
+        }
+    }
+
+    const isFocusOpen = Boolean(showPanel && activeTab === 'vars' && activeEditorEl && focusedDef);
+    panel.classList.toggle('st-pve-focus-open', isFocusOpen);
+    body.classList.toggle('st-pve-focus-mode', isFocusOpen);
+
     if (!showPanel) {
         updateDirtyUi();
         return;
@@ -1591,8 +1740,8 @@ function renderPanel(groups, varNames, forceRebuild = false) {
     tabPreview?.classList.toggle('st-pve-tab-active', activeTab === 'preview');
 
     const signature = activeTab === 'preview'
-        ? `preview::${currentPromptId || ''}::${getEditorValue(activeEditorEl)}::${groups.map(g => g.definitions.map(d => `${d.id}=${d.sourceEnabled ? 1 : 0}:${d.editedValue}`).join('|')).join(';')}`
-        : `vars::${currentPromptId || ''}::${activeEditorEl ? '1' : '0'}::${groups.map(g => `${g.varName}:${g.definitions.map(d => `${d.id}:${d.originalValue}:${d.overwritten ? 1 : 0}:${d.sourceEnabled ? 1 : 0}`).join('|')}`).join(';')}`;
+        ? `preview::${currentPromptId || ''}::${settings.maximized ? 1 : 0}::${getEditorValue(activeEditorEl)}::${groups.map(g => g.definitions.map(d => `${d.id}=${d.sourceEnabled ? 1 : 0}:${d.editedValue}`).join('|')).join(';')}`
+        : `vars::${currentPromptId || ''}::${settings.maximized ? 1 : 0}::${focusedBindingId || ''}::${activeEditorEl ? '1' : '0'}::${groups.map(g => `${g.varName}:${g.isNested ? 1 : 0}:${g.definitions.map(d => `${d.id}:${d.originalValue}:${d.overwritten ? 1 : 0}:${d.sourceEnabled ? 1 : 0}`).join('|')}`).join(';')}`;
 
     if (!forceRebuild && signature === lastRenderSignature && body.childElementCount > 0) {
         updateDirtyUi();
@@ -1659,17 +1808,197 @@ function renderPanel(groups, varNames, forceRebuild = false) {
         return;
     }
 
+    const createBindingCard = (def, { focused = false } = {}) => {
+        const card = document.createElement('div');
+        card.className = 'st-pve-card';
+        if (focused) card.classList.add('st-pve-focus-card');
+        if (def.overwritten) card.classList.add('st-pve-overwritten');
+        if (!def.sourceEnabled) card.classList.add('st-pve-disabled');
+
+        const meta = document.createElement('div');
+        meta.className = 'st-pve-card-meta';
+
+        const leftMeta = document.createElement('div');
+        leftMeta.className = 'st-pve-card-meta-left';
+
+        const typeBadge = document.createElement('span');
+        typeBadge.className = `st-pve-badge st-pve-badge-${def.macroType}`;
+        typeBadge.textContent = def.macroType;
+        leftMeta.appendChild(typeBadge);
+
+        const sourceSpan = document.createElement('span');
+        sourceSpan.className = 'st-pve-source';
+        sourceSpan.textContent = `From: ${def.sourcePromptName}`;
+        leftMeta.appendChild(sourceSpan);
+
+        if (!def.sourceEnabled) {
+            const disabledBadge = document.createElement('span');
+            disabledBadge.className = 'st-pve-pill st-pve-pill-warn';
+            disabledBadge.textContent = 'Disabled';
+            leftMeta.appendChild(disabledBadge);
+        }
+
+        if (def.overwritten) {
+            const overBadge = document.createElement('span');
+            overBadge.className = 'st-pve-pill st-pve-pill-muted';
+            overBadge.textContent = 'Overwritten below';
+            leftMeta.appendChild(overBadge);
+        }
+
+        meta.appendChild(leftMeta);
+
+        const actions = document.createElement('div');
+        actions.className = 'st-pve-card-actions';
+
+        const revertBtn = document.createElement('button');
+        revertBtn.type = 'button';
+        revertBtn.className = 'menu_button st-pve-revert-btn';
+        revertBtn.title = 'Revert changes to this variable';
+        revertBtn.innerHTML = '<i class="fa-solid fa-rotate-left"></i>';
+        revertBtn.style.visibility = def.editedValue !== def.originalValue ? 'visible' : 'hidden';
+        actions.appendChild(revertBtn);
+
+        if (!focused) {
+            const cardExpandBtn = document.createElement('button');
+            cardExpandBtn.type = 'button';
+            cardExpandBtn.className = 'menu_button st-pve-card-expand-btn';
+            cardExpandBtn.title = 'Open in expanded editor';
+            cardExpandBtn.innerHTML = '<i class="fa-solid fa-up-right-and-down-left-from-center"></i>';
+            cardExpandBtn.addEventListener('click', () => {
+                focusedBindingId = def.id;
+                renderPanel(groups, varNames, true);
+            });
+            actions.appendChild(cardExpandBtn);
+        }
+
+        if (!def.isCurrentPrompt) {
+            const promptToggleBtn = document.createElement('button');
+            promptToggleBtn.type = 'button';
+            promptToggleBtn.className = `menu_button st-pve-prompt-toggle ${def.sourceEnabled ? 'st-pve-prompt-on' : 'st-pve-prompt-off'}`;
+            promptToggleBtn.setAttribute('aria-pressed', def.sourceEnabled ? 'true' : 'false');
+            promptToggleBtn.title = def.sourceEnabled
+                ? `Turn off prompt "${def.sourcePromptName}"`
+                : `Turn on prompt "${def.sourcePromptName}"`;
+            promptToggleBtn.innerHTML = def.sourceEnabled
+                ? '<i class="fa-solid fa-toggle-on"></i> <span>On</span>'
+                : '<i class="fa-solid fa-toggle-off"></i> <span>Off</span>';
+
+            promptToggleBtn.addEventListener('click', async () => {
+                promptToggleBtn.disabled = true;
+                try {
+                    const ok = await togglePromptEnabled(def.sourcePromptId, !def.sourceEnabled);
+                    if (ok) {
+                        await refreshPanel({ preserveUnsaved: true, forceRebuild: true });
+                    }
+                } finally {
+                    promptToggleBtn.disabled = false;
+                }
+            });
+
+            actions.appendChild(promptToggleBtn);
+        }
+
+        meta.appendChild(actions);
+        card.appendChild(meta);
+
+        const textarea = document.createElement('textarea');
+        textarea.className = 'text_pole st-pve-textarea';
+        textarea.value = def.editedValue;
+        textarea.placeholder = `(empty ${def.macroType} value)`;
+
+        const syncCardState = () => {
+            const isDirty = def.editedValue !== def.originalValue;
+            card.classList.toggle('st-pve-dirty', isDirty);
+            revertBtn.style.visibility = isDirty ? 'visible' : 'hidden';
+            updateDirtyUi();
+        };
+
+        textarea.addEventListener('input', () => {
+            def.editedValue = textarea.value;
+            if (!focused) autoResizeTextarea(textarea);
+            syncCardState();
+        });
+
+        revertBtn.addEventListener('click', () => {
+            def.editedValue = def.originalValue;
+            textarea.value = def.originalValue;
+            if (!focused) autoResizeTextarea(textarea);
+            syncCardState();
+        });
+
+        card.classList.toggle('st-pve-dirty', def.editedValue !== def.originalValue);
+        card.appendChild(textarea);
+
+        if (!focused) {
+            requestAnimationFrame(() => autoResizeTextarea(textarea));
+        }
+
+        return { card, textarea };
+    };
+
+    if (focusedGroup && focusedDef) {
+        const focusHeader = document.createElement('div');
+        focusHeader.className = 'st-pve-focus-header';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'st-pve-group-title-wrap';
+
+        const backBtn = document.createElement('button');
+        backBtn.type = 'button';
+        backBtn.className = 'menu_button st-pve-copy-btn';
+        backBtn.innerHTML = '<i class="fa-solid fa-arrow-left"></i> All Variables';
+        backBtn.addEventListener('click', () => {
+            focusedBindingId = null;
+            renderPanel(groups, varNames, true);
+        });
+        titleWrap.appendChild(backBtn);
+
+        const varTitle = document.createElement('code');
+        varTitle.className = 'st-pve-var-name';
+        varTitle.textContent = `{{getvar::${focusedGroup.varName}}}`;
+        titleWrap.appendChild(varTitle);
+
+        if (focusedGroup.isNested && focusedGroup.referencedBy?.length) {
+            const nestedPill = document.createElement('span');
+            nestedPill.className = 'st-pve-pill st-pve-pill-nested';
+            nestedPill.textContent = `Nested in: ${focusedGroup.referencedBy.join(', ')}`;
+            titleWrap.appendChild(nestedPill);
+        }
+
+        focusHeader.appendChild(titleWrap);
+        body.appendChild(focusHeader);
+
+        const { card, textarea } = createBindingCard(focusedDef, { focused: true });
+        body.appendChild(card);
+        requestAnimationFrame(() => textarea.focus());
+        updateDirtyUi();
+        return;
+    }
+
     for (const group of groups) {
         const groupEl = document.createElement('div');
         groupEl.className = 'st-pve-group';
+        if (group.isNested) groupEl.classList.add('st-pve-nested');
 
         const headerEl = document.createElement('div');
         headerEl.className = 'st-pve-group-header';
 
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'st-pve-group-title-wrap';
+
         const varTitle = document.createElement('code');
         varTitle.className = 'st-pve-var-name';
         varTitle.textContent = `{{getvar::${group.varName}}}`;
-        headerEl.appendChild(varTitle);
+        titleWrap.appendChild(varTitle);
+
+        if (group.isNested && group.referencedBy?.length) {
+            const nestedPill = document.createElement('span');
+            nestedPill.className = 'st-pve-pill st-pve-pill-nested';
+            nestedPill.textContent = `Nested in: ${group.referencedBy.join(', ')}`;
+            titleWrap.appendChild(nestedPill);
+        }
+
+        headerEl.appendChild(titleWrap);
 
         const countBadge = document.createElement('span');
         countBadge.className = 'st-pve-count';
@@ -1683,115 +2012,8 @@ function renderPanel(groups, varNames, forceRebuild = false) {
         groupEl.appendChild(headerEl);
 
         for (const def of group.definitions) {
-            const card = document.createElement('div');
-            card.className = 'st-pve-card';
-            if (def.overwritten) card.classList.add('st-pve-overwritten');
-            if (!def.sourceEnabled) card.classList.add('st-pve-disabled');
-
-            const meta = document.createElement('div');
-            meta.className = 'st-pve-card-meta';
-
-            const leftMeta = document.createElement('div');
-            leftMeta.className = 'st-pve-card-meta-left';
-
-            const typeBadge = document.createElement('span');
-            typeBadge.className = `st-pve-badge st-pve-badge-${def.macroType}`;
-            typeBadge.textContent = def.macroType;
-            leftMeta.appendChild(typeBadge);
-
-            const sourceSpan = document.createElement('span');
-            sourceSpan.className = 'st-pve-source';
-            sourceSpan.textContent = `From: ${def.sourcePromptName}`;
-            leftMeta.appendChild(sourceSpan);
-
-            if (!def.sourceEnabled) {
-                const disabledBadge = document.createElement('span');
-                disabledBadge.className = 'st-pve-pill st-pve-pill-warn';
-                disabledBadge.textContent = 'Disabled';
-                leftMeta.appendChild(disabledBadge);
-            }
-
-            if (def.overwritten) {
-                const overBadge = document.createElement('span');
-                overBadge.className = 'st-pve-pill st-pve-pill-muted';
-                overBadge.textContent = 'Overwritten below';
-                leftMeta.appendChild(overBadge);
-            }
-
-            meta.appendChild(leftMeta);
-
-            const actions = document.createElement('div');
-            actions.className = 'st-pve-card-actions';
-
-            const revertBtn = document.createElement('button');
-            revertBtn.type = 'button';
-            revertBtn.className = 'menu_button st-pve-revert-btn';
-            revertBtn.title = 'Revert changes to this variable';
-            revertBtn.innerHTML = '<i class="fa-solid fa-rotate-left"></i>';
-            revertBtn.style.visibility = def.editedValue !== def.originalValue ? 'visible' : 'hidden';
-            actions.appendChild(revertBtn);
-
-            if (!def.isCurrentPrompt) {
-                const promptToggleBtn = document.createElement('button');
-                promptToggleBtn.type = 'button';
-                promptToggleBtn.className = `menu_button st-pve-prompt-toggle ${def.sourceEnabled ? 'st-pve-prompt-on' : 'st-pve-prompt-off'}`;
-                promptToggleBtn.setAttribute('aria-pressed', def.sourceEnabled ? 'true' : 'false');
-                promptToggleBtn.title = def.sourceEnabled
-                    ? `Turn off prompt "${def.sourcePromptName}"`
-                    : `Turn on prompt "${def.sourcePromptName}"`;
-                promptToggleBtn.innerHTML = def.sourceEnabled
-                    ? '<i class="fa-solid fa-toggle-on"></i> <span>On</span>'
-                    : '<i class="fa-solid fa-toggle-off"></i> <span>Off</span>';
-
-                promptToggleBtn.addEventListener('click', async () => {
-                    promptToggleBtn.disabled = true;
-                    try {
-                        const ok = await togglePromptEnabled(def.sourcePromptId, !def.sourceEnabled);
-                        if (ok) {
-                            await refreshPanel({ preserveUnsaved: true, forceRebuild: true });
-                        }
-                    } finally {
-                        promptToggleBtn.disabled = false;
-                    }
-                });
-
-                actions.appendChild(promptToggleBtn);
-            }
-
-            meta.appendChild(actions);
-
-            card.appendChild(meta);
-
-            const textarea = document.createElement('textarea');
-            textarea.className = 'text_pole st-pve-textarea';
-            textarea.value = def.editedValue;
-            textarea.placeholder = `(empty ${def.macroType} value)`;
-
-            const syncCardState = () => {
-                const isDirty = def.editedValue !== def.originalValue;
-                card.classList.toggle('st-pve-dirty', isDirty);
-                revertBtn.style.visibility = isDirty ? 'visible' : 'hidden';
-                updateDirtyUi();
-            };
-
-            textarea.addEventListener('input', () => {
-                def.editedValue = textarea.value;
-                autoResizeTextarea(textarea);
-                syncCardState();
-            });
-
-            revertBtn.addEventListener('click', () => {
-                def.editedValue = def.originalValue;
-                textarea.value = def.originalValue;
-                autoResizeTextarea(textarea);
-                syncCardState();
-            });
-
-            card.classList.toggle('st-pve-dirty', def.editedValue !== def.originalValue);
-            card.appendChild(textarea);
+            const { card } = createBindingCard(def);
             groupEl.appendChild(card);
-
-            requestAnimationFrame(() => autoResizeTextarea(textarea));
         }
 
         body.appendChild(groupEl);
@@ -1811,6 +2033,7 @@ async function refreshPanel({ preserveUnsaved = true, forceRebuild = false } = {
         activeEditorEl = null;
         activeContainer = null;
         isPreviewOpen = false;
+        focusedBindingId = null;
         lastPreviewSignature = '';
         lastCheckedEditor = null;
         lastCheckedText = '';
